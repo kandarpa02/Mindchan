@@ -19,17 +19,27 @@ dependencies = [
     "python-dotenv>=1.1.0",
     "typer>=0.20.0",
     "rich>=14.0.0",
+    "keyring>=25.0.0",
+    "Markdown>=3.7",
+    "bleach>=6.2.0",
     "playwright==1.65.1",
     "bs4",
     "ddgs==9.16.1"
 
 ]
 
+[project.scripts]
+orbit = "orbit_agent.cli:app"
+
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["main*"]
+include = ["orbit_agent*", "skills*"]
 exclude = ["workspace*"]
+
+[tool.setuptools.package-data]
+orbit_agent = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "prompts/*.md"]
+skills = ["**/*.md"]

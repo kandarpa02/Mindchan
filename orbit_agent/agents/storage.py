@@ -1,6 +1,11 @@
 
 from abc import ABC, abstractmethod
-from agents import Session
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import sqlite3
+from agents import Session, SQLiteSession
 from agents.items import TResponseInputItem
 
 
@@ -59,3 +64,407 @@ class InMemoryStore(StorageProvider):
             self.sessions[key] = InMemorySession(session_id)
 
         return self.sessions[key]
+
+
+class SQLiteStore(StorageProvider):
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path).expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._sessions: dict[tuple[str, str | None, str], SQLiteSession] = {}
+        with self._connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_chats (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS orbit_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(user_id, content)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_attachments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id INTEGER NOT NULL REFERENCES dashboard_messages(id) ON DELETE CASCADE,
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    content BLOB NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_provider (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    base_url TEXT NOT NULL,
+                    model TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS orbit_memories_user ON orbit_memories(user_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS dashboard_messages_session ON dashboard_messages(session_id, id)"
+            )
+
+    def _connect(self):
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+
+    @contextmanager
+    def _connection(self):
+        connection = self._connect()
+        try:
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def get_session(
+        self,
+        session_id: str,
+        user_id: str,
+        workspace_id: str | None = None,
+    ) -> Session:
+        key = (user_id, workspace_id, session_id)
+        if key not in self._sessions:
+            namespaced_id = f"{user_id}:{workspace_id or ''}:{session_id}"
+            self._sessions[key] = SQLiteSession(namespaced_id, str(self.db_path))
+        return self._sessions[key]
+
+    def close(self) -> None:
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
+
+    def touch_chat(self, session_id: str, title: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        title = " ".join(title.split())[:72] or "New chat"
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO dashboard_chats (session_id, title, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET updated_at = excluded.updated_at
+                """,
+                (session_id, title, now),
+            )
+
+    def set_provider(self, base_url: str, model: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO dashboard_provider (id, base_url, model)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    base_url = excluded.base_url,
+                    model = excluded.model
+                """,
+                (base_url, model),
+            )
+
+    def get_provider(self) -> dict[str, str] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT base_url, model FROM dashboard_provider WHERE id = 1"
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_chats(self) -> list[dict[str, str]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT session_id, title, updated_at
+                FROM dashboard_chats
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        attachments: list[dict] | None = None,
+    ) -> int:
+        if role not in {"user", "assistant"}:
+            raise ValueError(f"Unsupported dashboard message role: {role}")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO dashboard_messages (session_id, role, content, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, role, content, datetime.now(timezone.utc).isoformat()),
+            )
+            message_id = cursor.lastrowid
+            for attachment in attachments or []:
+                connection.execute(
+                    """
+                    INSERT INTO dashboard_attachments
+                        (message_id, file_name, mime_type, content)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        message_id,
+                        attachment["file_name"],
+                        attachment["mime_type"],
+                        attachment["content"],
+                    ),
+                )
+        return message_id
+
+    def list_messages(self, session_id: str) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, role, content FROM dashboard_messages
+                WHERE session_id = ? ORDER BY id
+                """,
+                (session_id,),
+            ).fetchall()
+            messages = []
+            for row in rows:
+                attachments = connection.execute(
+                    """
+                    SELECT id, file_name, mime_type FROM dashboard_attachments
+                    WHERE message_id = ? ORDER BY id
+                    """,
+                    (row["id"],),
+                ).fetchall()
+                messages.append(
+                    {
+                        "role": row["role"],
+                        "content": row["content"],
+                        "attachments": [dict(item) for item in attachments],
+                    }
+                )
+        return messages
+
+    async def replace_user_message(
+        self,
+        session_id: str,
+        message_index: int,
+        content: str,
+        attachments: list[dict] | None = None,
+        user_id: str = "dashboard",
+    ) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, role FROM dashboard_messages
+                WHERE session_id = ? ORDER BY id
+                """,
+                (session_id,),
+            ).fetchall()
+            if message_index < 0 or message_index >= len(rows):
+                raise ValueError("The message to edit no longer exists.")
+            target = rows[message_index]
+            if target["role"] != "user":
+                raise ValueError("Only user messages can be edited.")
+            retained_attachments = connection.execute(
+                """
+                SELECT file_name, mime_type, content FROM dashboard_attachments
+                WHERE message_id = ? ORDER BY id
+                """,
+                (target["id"],),
+            ).fetchall()
+
+        session = self.get_session(session_id, user_id)
+        items = await session.get_items()
+        user_messages_seen = 0
+        target_item_index = None
+        for index, item in enumerate(items):
+            if isinstance(item, dict) and item.get("role") == "user":
+                if user_messages_seen == sum(
+                    row["role"] == "user" for row in rows[:message_index]
+                ):
+                    target_item_index = index
+                    break
+                user_messages_seen += 1
+        if target_item_index is None:
+            raise ValueError("The saved conversation no longer matches this message.")
+        await session.clear_session()
+        if target_item_index:
+            await session.add_items(items[:target_item_index])
+
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM dashboard_messages WHERE session_id = ? AND id >= ?",
+                (session_id, target["id"]),
+            )
+            chosen_attachments = (
+                [
+                    *[
+                        {
+                            "file_name": row["file_name"],
+                            "mime_type": row["mime_type"],
+                            "content": row["content"],
+                        }
+                        for row in retained_attachments
+                    ],
+                    *attachments,
+                ]
+                if attachments is not None
+                else [
+                    {
+                        "file_name": row["file_name"],
+                        "mime_type": row["mime_type"],
+                        "content": row["content"],
+                    }
+                    for row in retained_attachments
+                ]
+            )
+            cursor = connection.execute(
+                """
+                INSERT INTO dashboard_messages (session_id, role, content, created_at)
+                VALUES (?, 'user', ?, ?)
+                """,
+                (session_id, content, datetime.now(timezone.utc).isoformat()),
+            )
+            for attachment in chosen_attachments:
+                connection.execute(
+                    """
+                    INSERT INTO dashboard_attachments
+                        (message_id, file_name, mime_type, content)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        cursor.lastrowid,
+                        attachment["file_name"],
+                        attachment["mime_type"],
+                        attachment["content"],
+                    ),
+                )
+        self.touch_chat(session_id, content)
+        return [
+            {
+                "file_name": row["file_name"],
+                "mime_type": row["mime_type"],
+                "content": row["content"],
+            }
+            for row in chosen_attachments
+        ]
+
+    async def delete_chat(self, session_id: str, user_id: str = "dashboard") -> None:
+        key = (user_id, None, session_id)
+        session = self.get_session(session_id, user_id)
+        await session.clear_session()
+        session.close()
+        self._sessions.pop(key, None)
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM dashboard_messages WHERE session_id = ?",
+                (session_id,),
+            )
+            connection.execute(
+                "DELETE FROM dashboard_chats WHERE session_id = ?",
+                (session_id,),
+            )
+
+    async def context_usage(self, session_id: str, user_id: str = "dashboard") -> dict[str, int]:
+        items = await self.get_session(session_id, user_id).get_items()
+        serialized = [str(item) for item in items]
+        characters = sum(len(item) for item in serialized)
+        return {
+            "items": len(items),
+            "tokens": (characters + 3) // 4,
+        }
+
+    def add_memory(self, user_id: str, content: str) -> dict[str, str | int]:
+        content = " ".join(content.split())
+        if not content:
+            raise ValueError("Memory content cannot be empty.")
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO orbit_memories (user_id, content, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, content, created_at),
+            )
+            row = connection.execute(
+                """
+                SELECT id, content, created_at FROM orbit_memories
+                WHERE user_id = ? AND content = ?
+                """,
+                (user_id, content),
+            ).fetchone()
+        return dict(row)
+
+    def delete_memory(self, memory_id: int, user_id: str) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
+                (memory_id, user_id),
+            )
+        return cursor.rowcount > 0
+
+    def search_memories(
+        self,
+        query: str,
+        user_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, str | int]]:
+        terms = list(dict.fromkeys(
+            word.lower() for word in re.findall(r"[a-zA-Z0-9_-]{3,}", query)
+        ))[:10]
+        with self._connection() as connection:
+            if terms:
+                clauses = " OR ".join("lower(content) LIKE ?" for _ in terms)
+                rows = connection.execute(
+                    f"""
+                    SELECT id, content, created_at FROM orbit_memories
+                    WHERE user_id = ? AND ({clauses})
+                    ORDER BY created_at DESC
+                    LIMIT 100
+                    """,
+                    (user_id, *(f"%{term}%" for term in terms)),
+                ).fetchall()
+                ranked = sorted(
+                    rows,
+                    key=lambda row: sum(
+                        term in row["content"].lower() for term in terms
+                    ),
+                    reverse=True,
+                )
+                return [dict(row) for row in ranked[:limit]]
+
+            rows = connection.execute(
+                """
+                SELECT id, content, created_at FROM orbit_memories
+                WHERE user_id = ? ORDER BY created_at DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]

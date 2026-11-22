@@ -2,7 +2,7 @@ from pathlib import Path
 
 from skills.base import format_skill_catalog
 
-INSTRUCTIONS_DIR = Path("main/prompts")
+INSTRUCTIONS_DIR = Path(__file__).resolve().parent
 
 def load_agent_instructions() -> str:
     files = [

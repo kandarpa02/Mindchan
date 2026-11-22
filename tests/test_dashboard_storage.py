@@ -1,0 +1,363 @@
+import tempfile
+import unittest
+import base64
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from orbit_agent.dashboard import create_app, render_markdown
+from orbit_agent.agents.storage import SQLiteStore
+
+
+class FakeRun:
+    final_output = "Hello from Orbit"
+
+    def __init__(self, store, session_id, user_id, message, events=None):
+        self.store = store
+        self.session_id = session_id
+        self.user_id = user_id
+        self.message = message
+        self.events = events or []
+
+    async def stream_events(self):
+        session = self.store.get_session(self.session_id, self.user_id)
+        await session.add_items(
+            [
+                {"role": "user", "content": self.message},
+                {"role": "assistant", "content": self.final_output},
+            ]
+        )
+        for event in self.events:
+            yield event
+        if False:
+            yield None
+
+
+class FakeClient:
+    def __init__(self, store, events=None):
+        self.store = store
+        self.last_input = None
+        self.events = events or []
+
+    async def chat_box(self, *args, **kwargs):
+        self.last_input = args[1]
+        return FakeRun(
+            self.store,
+            kwargs["session_id"],
+            kwargs["user_id"],
+            self.last_input,
+            self.events,
+        )
+
+
+class FakeCredentials:
+    def __init__(self):
+        self.secrets = {}
+
+    def get_password(self, service, username):
+        return self.secrets.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.secrets[(service, username)] = password
+
+
+class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
+    def test_markdown_supports_common_syntax_and_removes_unsafe_markup(self):
+        rendered = render_markdown(
+            "# A title\n\n**Bold** and `inline`.\n\n"
+            "```python\nprint('hi')\n```\n\n"
+            "| A | B |\n| --- | --- |\n| one | two |\n\n"
+            "[unsafe](javascript:alert(1))\n\n"
+            "<script>alert(1)</script>"
+        )
+
+        self.assertIn("<h1>A title</h1>", rendered)
+        self.assertIn("<strong>Bold</strong>", rendered)
+        self.assertIn('<code class="language-python">', rendered)
+        self.assertIn("<table>", rendered)
+        self.assertNotIn("<script", rendered.lower())
+        self.assertNotIn('href="javascript:', rendered.lower())
+
+    async def test_session_and_chat_messages_survive_store_recreation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "orbit.sqlite3"
+            store = SQLiteStore(path)
+            session = store.get_session("chat-1", "dashboard")
+            await session.add_items([{"role": "user", "content": "hello"}])
+            store.touch_chat("chat-1", "A saved chat")
+            store.save_message("chat-1", "user", "hello")
+            store.close()
+
+            reopened = SQLiteStore(path)
+            restored_session = reopened.get_session("chat-1", "dashboard")
+            self.assertEqual(await restored_session.get_items(), [{"role": "user", "content": "hello"}])
+            self.assertEqual(reopened.list_messages("chat-1")[0]["content"], "hello")
+            self.assertEqual(reopened.list_chats()[0]["title"], "A saved chat")
+            reopened.close()
+
+    async def test_editing_a_turn_truncates_later_session_and_transcript_items(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            session = store.get_session("chat-1", "dashboard")
+            await session.add_items(
+                [
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "first answer"},
+                    {"role": "user", "content": "second"},
+                    {"role": "assistant", "content": "second answer"},
+                ]
+            )
+            store.save_message("chat-1", "user", "first")
+            store.save_message("chat-1", "assistant", "first answer")
+            store.save_message(
+                "chat-1",
+                "user",
+                "second",
+                attachments=[
+                    {
+                        "file_name": "note.txt",
+                        "mime_type": "text/plain",
+                        "content": b"kept file",
+                    }
+                ],
+            )
+            store.save_message("chat-1", "assistant", "second answer")
+
+            retained = await store.replace_user_message(
+                "chat-1",
+                2,
+                "edited second",
+                user_id="dashboard",
+            )
+
+            self.assertEqual(
+                await session.get_items(),
+                [
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "first answer"},
+                ],
+            )
+            self.assertEqual(retained[0]["content"], b"kept file")
+            self.assertEqual(
+                [item["content"] for item in store.list_messages("chat-1")],
+                ["first", "first answer", "edited second"],
+            )
+            store.close()
+
+    def test_memory_search_is_scoped_and_deduplicated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            first = store.add_memory("dashboard", "My favorite color is green.")
+            duplicate = store.add_memory("dashboard", "My favorite color is green.")
+            store.add_memory("other-user", "My favorite color is blue.")
+
+            self.assertEqual(first["id"], duplicate["id"])
+            self.assertEqual(
+                [item["content"] for item in store.search_memories("favorite color", "dashboard")],
+                ["My favorite color is green."],
+            )
+            self.assertTrue(store.delete_memory(first["id"], "dashboard"))
+            self.assertFalse(store.delete_memory(first["id"], "dashboard"))
+            store.close()
+
+    def test_chat_endpoint_streams_and_persists_both_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                fake_client = FakeClient(
+                    app.state.store,
+                    events=[
+                        SimpleNamespace(
+                            type="run_item_stream_event",
+                            item=SimpleNamespace(
+                                type="tool_call_item",
+                                raw_item=SimpleNamespace(
+                                    name="web",
+                                    arguments='{"action":"search"}',
+                                ),
+                                call_id="search-1",
+                            ),
+                        ),
+                        SimpleNamespace(
+                            type="run_item_stream_event",
+                            item=SimpleNamespace(
+                                type="tool_call_output_item",
+                                call_id="search-1",
+                                output="Found three useful pages",
+                            ),
+                        ),
+                    ],
+                )
+                app.state.client = fake_client
+                response = client.post(
+                    "/api/chat",
+                    json={
+                        "session_id": "test-chat",
+                        "message": "Hello",
+                        "model": "test-model",
+                    },
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('"type": "delta"', response.text)
+                self.assertIn('"type": "markdown"', response.text)
+                self.assertIn("Hello from Orbit", response.text)
+                self.assertIn("Running web", response.text)
+                self.assertIn("Web complete", response.text)
+                self.assertIn("Found three useful pages", response.text)
+                self.assertIn('"type": "done"', response.text)
+                self.assertEqual(
+                    client.get("/api/chats/test-chat/messages").json()["messages"],
+                    [
+                        {
+                            "role": "user",
+                            "content": "Hello",
+                            "attachments": [],
+                            "html": "<p>Hello</p>",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "Hello from Orbit",
+                            "attachments": [],
+                            "html": "<p>Hello from Orbit</p>",
+                        },
+                    ],
+                )
+                self.assertEqual(fake_client.last_input, "Hello")
+                self.assertIn("/static/app.css", client.get("/").text)
+                self.assertEqual(client.get("/static/app.js").status_code, 200)
+                preview = client.post(
+                    "/api/markdown",
+                    json={"content": "A **formatted** message"},
+                )
+                self.assertEqual(
+                    preview.json()["html"],
+                    "<p>A <strong>formatted</strong> message</p>",
+                )
+                self.assertEqual(client.delete("/api/chats/test-chat").status_code, 200)
+                self.assertEqual(client.get("/api/chats").json()["chats"], [])
+
+    async def test_editing_chat_turn_resends_and_drops_later_turns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                app.state.client = FakeClient(app.state.store)
+                for message in ("first prompt", "later prompt"):
+                    response = client.post(
+                        "/api/chat",
+                        json={
+                            "session_id": "edit-chat",
+                            "message": message,
+                            "model": "test-model",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 200)
+
+                edited = client.post(
+                    "/api/chat",
+                    json={
+                        "session_id": "edit-chat",
+                        "message": "corrected prompt",
+                        "model": "test-model",
+                        "edit_index": 0,
+                    },
+                )
+                self.assertEqual(edited.status_code, 200)
+                messages = client.get("/api/chats/edit-chat/messages").json()["messages"]
+                self.assertEqual(
+                    [(item["role"], item["content"]) for item in messages],
+                    [
+                        ("user", "corrected prompt"),
+                        ("assistant", "Hello from Orbit"),
+                    ],
+                )
+                items = await app.state.store.get_session(
+                    "edit-chat",
+                    "dashboard",
+                ).get_items()
+                self.assertEqual(len(items), 2)
+                self.assertEqual(items[0]["content"], "corrected prompt")
+
+    def test_provider_is_saved_to_credentials_and_restored_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dashboard.sqlite3"
+            credentials = FakeCredentials()
+            app = create_app(path, credentials=credentials)
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                configured = client.post(
+                    "/api/configure",
+                    json={
+                        "base_url": "https://api.example.test/v1",
+                        "api_key": "do-not-return-this-key",
+                        "model": "sample-model",
+                    },
+                )
+                self.assertEqual(configured.status_code, 200)
+                self.assertNotIn("do-not-return-this-key", configured.text)
+                self.assertNotIn("do-not-return-this-key", client.get("/api/status").text)
+                self.assertEqual(
+                    client.post("/api/model", json={"model": "updated-model"}).status_code,
+                    200,
+                )
+
+            restarted = create_app(path, credentials=credentials)
+            with TestClient(restarted, base_url="http://127.0.0.1") as client:
+                status = client.get("/api/status").json()
+                self.assertTrue(status["configured"])
+                self.assertTrue(status["has_provider"])
+                self.assertEqual(status["model"], "updated-model")
+                self.assertEqual(status["base_url"], "https://api.example.test/v1")
+
+    def test_existing_provider_can_be_identified_without_available_credential(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dashboard.sqlite3"
+            SQLiteStore(path).set_provider("https://api.example.test/v1", "sample-model")
+            app = create_app(path, credentials=FakeCredentials())
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                status = client.get("/api/status").json()
+                self.assertFalse(status["configured"])
+                self.assertTrue(status["has_provider"])
+
+    def test_multiple_file_attachments_are_sent_to_the_agent_and_deletable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                fake_client = FakeClient(app.state.store)
+                app.state.client = fake_client
+                response = client.post(
+                    "/api/chat",
+                    json={
+                        "session_id": "files",
+                        "message": "Summarize these",
+                        "model": "test-model",
+                        "attachments": [
+                            {
+                                "file_name": "notes.txt",
+                                "mime_type": "text/plain",
+                                "data": base64.b64encode(b"project notes").decode(),
+                            },
+                            {
+                                "file_name": "pixel.png",
+                                "mime_type": "image/png",
+                                "data": base64.b64encode(b"image bytes").decode(),
+                            },
+                        ],
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(fake_client.last_input[0]["role"], "user")
+                blocks = fake_client.last_input[0]["content"]
+                self.assertTrue(any("project notes" in block.get("text", "") for block in blocks))
+                self.assertTrue(any(block.get("type") == "input_image" for block in blocks))
+                message = client.get("/api/chats/files/messages").json()["messages"][0]
+                self.assertEqual(len(message["attachments"]), 2)
+
+                memory = app.state.store.add_memory("dashboard", "Temporary fact")
+                deleted = client.delete(f"/api/memories/{memory['id']}")
+                self.assertEqual(deleted.status_code, 200)
+                self.assertEqual(client.get("/api/memories").json()["memories"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

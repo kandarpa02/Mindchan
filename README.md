@@ -24,3 +24,20 @@ it recursively deletes the selected directory but refuses the workspace root.
 
 The existing `execute_command` tool runs on the host and is not an OS sandbox.
 Use it only when host command execution is explicitly intended.
+
+## Local chat dashboard
+
+Install ORBIT, then run `orbit dashboard` and open
+`http://127.0.0.1:3940`. Enter an OpenAI-compatible base URL, API key, and
+model in the setup screen. The dashboard streams responses and tool activity,
+and stores conversations and explicitly requested memories in
+`~/.orbit/dashboard.sqlite3` (override with `ORBIT_DASHBOARD_DB`). Provider
+settings persist in SQLite; API keys are stored in the operating system's
+credential manager and reused on restart. The dashboard also supports editing
+and resending user messages, deleting chats and memories, and attaching text
+files or images to a message. Its desktop-first interface uses a true-black
+OLED palette, San Francisco with system-font fallbacks, and sanitized Markdown
+rendering for chat messages.
+
+The dashboard binds to `127.0.0.1` by default. Keep it on localhost unless you
+have separately secured access to the machine.
