@@ -80,6 +80,7 @@ class OrbitClient:
                         "Save a useful personal fact only when the user explicitly asks you to remember it.",
                         SaveMemoryInput,
                         save_memory,
+                        requires_approval=True,
                     ),
                     create_tool(
                         "search_memories",
@@ -92,6 +93,7 @@ class OrbitClient:
                         "Delete one saved memory by its ID after finding the specific memory the user asked to forget.",
                         DeleteMemoryInput,
                         delete_memory,
+                        requires_approval=True,
                     ),
                 ]
             )

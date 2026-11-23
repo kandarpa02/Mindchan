@@ -1,13 +1,25 @@
+import asyncio
 import tempfile
 import unittest
 import base64
+import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from openai.types.responses import ResponseCompletedEvent
 
-from orbit_agent.dashboard import create_app, render_markdown
+from orbit_agent.dashboard import (
+    ChatRequest,
+    ToolApprovalDecision,
+    create_app,
+    render_markdown,
+)
 from orbit_agent.agents.storage import SQLiteStore
+from orbit_agent.tools.approval import request_tool_approval
+from openai.types.responses import ResponseTextDeltaEvent
 
 
 class FakeRun:
@@ -49,6 +61,43 @@ class FakeClient:
             self.last_input,
             self.events,
         )
+
+
+class CancellableRun:
+    final_output = ""
+
+    def __init__(self):
+        self.cancelled = False
+        self.allow_finish = asyncio.Event()
+
+    async def stream_events(self):
+        yield SimpleNamespace(
+            type="raw_response_event",
+            data=ResponseTextDeltaEvent.model_construct(
+                delta="Partial answer",
+                sequence_number=1,
+                type="response.output_text.delta",
+                item_id="item-1",
+                output_index=0,
+                content_index=0,
+            ),
+        )
+        await self.allow_finish.wait()
+        yield SimpleNamespace(
+            type="raw_response_event",
+            data=ResponseTextDeltaEvent.model_construct(
+                delta=" complete",
+                sequence_number=2,
+                type="response.output_text.delta",
+                item_id="item-1",
+                output_index=0,
+                content_index=0,
+            ),
+        )
+
+    def cancel(self):
+        self.cancelled = True
+        self.allow_finish.set()
 
 
 class FakeCredentials:
@@ -95,6 +144,44 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reopened.list_messages("chat-1")[0]["content"], "hello")
             self.assertEqual(reopened.list_chats()[0]["title"], "A saved chat")
             reopened.close()
+
+    async def test_assistant_token_usage_is_saved_and_legacy_schema_is_migrated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dashboard.sqlite3"
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE dashboard_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+            finally:
+                connection.close()
+            store = SQLiteStore(path)
+            store.save_message(
+                "usage-chat",
+                "assistant",
+                "Answer",
+                usage={"input_tokens": 12, "output_tokens": 8},
+            )
+            self.assertEqual(
+                store.list_messages("usage-chat"),
+                [
+                    {
+                        "role": "assistant",
+                        "content": "Answer",
+                        "attachments": [],
+                        "usage": {"input_tokens": 12, "output_tokens": 8},
+                    }
+                ],
+            )
+            store.close()
 
     async def test_editing_a_turn_truncates_later_session_and_transcript_items(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,6 +256,19 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     app.state.store,
                     events=[
                         SimpleNamespace(
+                            type="raw_response_event",
+                            data=ResponseCompletedEvent.model_construct(
+                                response=SimpleNamespace(
+                                    usage=SimpleNamespace(
+                                        input_tokens=17,
+                                        output_tokens=6,
+                                    )
+                                ),
+                                sequence_number=1,
+                                type="response.completed",
+                            ),
+                        ),
+                        SimpleNamespace(
                             type="run_item_stream_event",
                             item=SimpleNamespace(
                                 type="tool_call_item",
@@ -207,6 +307,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Web complete", response.text)
                 self.assertIn("Found three useful pages", response.text)
                 self.assertIn('"type": "done"', response.text)
+                self.assertIn(
+                    '"usage": {"input_tokens": 17, "output_tokens": 6}',
+                    response.text,
+                )
                 self.assertEqual(
                     client.get("/api/chats/test-chat/messages").json()["messages"],
                     [
@@ -221,12 +325,17 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                             "content": "Hello from Orbit",
                             "attachments": [],
                             "html": "<p>Hello from Orbit</p>",
+                            "usage": {"input_tokens": 17, "output_tokens": 6},
                         },
                     ],
                 )
                 self.assertEqual(fake_client.last_input, "Hello")
                 self.assertIn("/static/app.css", client.get("/").text)
+                self.assertIn("<title>OrbitAgent</title>", client.get("/").text)
                 self.assertEqual(client.get("/static/app.js").status_code, 200)
+                favicon = client.get("/static/favicon.svg")
+                self.assertEqual(favicon.status_code, 200)
+                self.assertIn("<svg", favicon.text)
                 preview = client.post(
                     "/api/markdown",
                     json={"content": "A **formatted** message"},
@@ -237,6 +346,299 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(client.delete("/api/chats/test-chat").status_code, 200)
                 self.assertEqual(client.get("/api/chats").json()["chats"], [])
+
+    def test_file_actions_are_limited_to_existing_workspace_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            workspace.mkdir()
+            target = workspace / "python_tasks" / "report.pdf"
+            target.parent.mkdir()
+            target.write_bytes(b"pdf")
+            outside = Path(directory) / "outside.pdf"
+            outside.write_bytes(b"pdf")
+            app = create_app(workspace / "dashboard.sqlite3")
+            with (
+                patch("orbit_agent.tools.system.WORKSPACE", workspace),
+                patch("orbit_agent.dashboard._perform_file_action") as perform,
+                TestClient(app, base_url="http://127.0.0.1") as client,
+            ):
+                opened = client.post(
+                    "/api/files/action",
+                    json={"path": "python_tasks/report.pdf", "action": "open"},
+                )
+                self.assertEqual(opened.status_code, 200)
+                perform.assert_called_once_with(target.resolve(), "open")
+                denied = client.post(
+                    "/api/files/action",
+                    json={"path": str(outside), "action": "open"},
+                )
+                self.assertEqual(denied.status_code, 403)
+                missing = client.post(
+                    "/api/files/action",
+                    json={"path": "python_tasks/missing.pdf", "action": "reveal"},
+                )
+                self.assertEqual(missing.status_code, 404)
+
+    async def test_closing_stream_keeps_background_run_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            run = CancellableRun()
+
+            class CancellableClient:
+                async def chat_box(self, *args, **kwargs):
+                    return run
+
+            app.state.client = CancellableClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="cancel-chat",
+                    message="stop this run",
+                    model="test-model",
+                )
+            )
+            body = response.body_iterator
+            for _ in range(4):
+                await body.__anext__()
+            await body.aclose()
+            self.assertFalse(run.cancelled)
+            status_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/run"
+            )
+            status = await status_route.endpoint(session_id="cancel-chat")
+            self.assertTrue(status["active"])
+            self.assertEqual(status["partial_text"], "Partial answer")
+            self.assertTrue(
+                any(event["title"] == "Writing response" for event in status["workflow_events"])
+            )
+            active_run = app.state.active_runs["cancel-chat"]
+            run.allow_finish.set()
+            await active_run.task
+            self.assertNotIn("cancel-chat", app.state.active_runs)
+            status = await status_route.endpoint(session_id="cancel-chat")
+            self.assertFalse(status["active"])
+            self.assertEqual(status["partial_text"], "")
+            self.assertGreaterEqual(status["workflow_cursor"], 4)
+            self.assertEqual(status["workflow_events"][-1]["title"], "Response complete")
+            latest = await status_route.endpoint(
+                session_id="cancel-chat",
+                after=status["workflow_cursor"] - 1,
+            )
+            self.assertEqual(
+                [event["title"] for event in latest["workflow_events"]],
+                ["Response complete"],
+            )
+            self.assertEqual(
+                [
+                    (message["role"], message["content"])
+                    for message in app.state.store.list_messages("cancel-chat")
+                ],
+                [
+                    ("user", "stop this run"),
+                    ("assistant", "Partial answer complete"),
+                ],
+            )
+            app.state.store.close()
+
+    async def test_sensitive_action_waits_for_one_time_dashboard_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+
+            class ApprovalRun:
+                final_output = "The action is complete."
+                approved = None
+
+                async def request_action(self):
+                    self.approved = await request_tool_approval(
+                        "execute_command",
+                        {"command": ["python", "--version"]},
+                    )
+
+                async def stream_events(self):
+                    await self.approval_task
+                    if False:
+                        yield None
+
+            run = ApprovalRun()
+
+            class ApprovalClient:
+                async def chat_box(self, *args, **kwargs):
+                    run.approval_task = asyncio.create_task(run.request_action())
+                    return run
+
+            app.state.client = ApprovalClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="approval-chat",
+                    message="Run a command",
+                    model="test-model",
+                )
+            )
+            body = response.body_iterator
+            approval_event = None
+            for _ in range(6):
+                payload = await asyncio.wait_for(body.__anext__(), timeout=1)
+                event = json.loads(payload[6:].strip())
+                if event["type"] == "approval_required":
+                    approval_event = event["approval"]
+                    break
+
+            self.assertIsNotNone(approval_event)
+            self.assertIsNone(run.approved)
+            status_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/run"
+            )
+            status = await status_route.endpoint(session_id="approval-chat")
+            self.assertEqual(status["pending_approvals"], [approval_event])
+
+            approve_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None)
+                == "/api/chats/{session_id}/approvals/{approval_id}"
+            )
+            result = await approve_route.endpoint(
+                session_id="approval-chat",
+                approval_id=approval_event["id"],
+                request=ToolApprovalDecision(approved=True),
+            )
+            self.assertEqual(result, {"approved": True})
+
+            async for _ in body:
+                pass
+            self.assertTrue(run.approved)
+            self.assertEqual(
+                app.state.store.list_messages("approval-chat")[-1]["content"],
+                "The action is complete.",
+            )
+            app.state.store.close()
+
+    async def test_stopping_run_cancels_pending_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+
+            class ApprovalRun:
+                final_output = ""
+                cancelled = False
+
+                async def request_action(self):
+                    await request_tool_approval(
+                        "execute_command",
+                        {"command": ["python", "--version"]},
+                    )
+
+                async def stream_events(self):
+                    await self.approval_task
+                    if False:
+                        yield None
+
+                def cancel(self):
+                    self.cancelled = True
+                    self.approval_task.cancel()
+
+            run = ApprovalRun()
+
+            class ApprovalClient:
+                async def chat_box(self, *args, **kwargs):
+                    run.approval_task = asyncio.create_task(run.request_action())
+                    return run
+
+            app.state.client = ApprovalClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="pending-approval-stop",
+                    message="Run a command",
+                    model="test-model",
+                )
+            )
+            body = response.body_iterator
+            for _ in range(6):
+                payload = await asyncio.wait_for(body.__anext__(), timeout=1)
+                event = json.loads(payload[6:].strip())
+                if event["type"] == "approval_required":
+                    break
+            else:
+                self.fail("Run did not request approval")
+
+            stop_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/stop"
+            )
+            self.assertEqual(
+                await stop_route.endpoint(session_id="pending-approval-stop"),
+                {"stopped": True},
+            )
+            self.assertTrue(run.cancelled)
+            async for _ in body:
+                pass
+            status_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/run"
+            )
+            status = await status_route.endpoint(
+                session_id="pending-approval-stop",
+            )
+            self.assertEqual(status["pending_approvals"], [])
+            app.state.store.close()
+
+    async def test_stop_endpoint_cancels_background_run_and_saves_partial_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            run = CancellableRun()
+
+            class CancellableClient:
+                async def chat_box(self, *args, **kwargs):
+                    return run
+
+            app.state.client = CancellableClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="stop-chat",
+                    message="stop this run",
+                    model="test-model",
+                )
+            )
+            body = response.body_iterator
+            for _ in range(4):
+                await body.__anext__()
+            stop_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/stop"
+            )
+            self.assertEqual(
+                await stop_route.endpoint(session_id="stop-chat"),
+                {"stopped": True},
+            )
+            self.assertTrue(run.cancelled)
+            self.assertEqual(
+                [
+                    (message["role"], message["content"])
+                    for message in app.state.store.list_messages("stop-chat")
+                ],
+                [
+                    ("user", "stop this run"),
+                    ("assistant", "Partial answer"),
+                ],
+            )
+            async for _ in body:
+                pass
+            app.state.store.close()
 
     async def test_editing_chat_turn_resends_and_drops_later_turns(self):
         with tempfile.TemporaryDirectory() as directory:

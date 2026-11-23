@@ -1,8 +1,8 @@
 import unittest
 
 from skills.base import format_skill_catalog, load_skill
-from main.prompts.base import load_agent_instructions
-from main.agents.skill_picker import LoadSkillInput, _load_skill
+from orbit_agent.prompts.base import load_agent_instructions
+from orbit_agent.agents.skill_picker import LoadSkillInput, _load_skill
 
 
 class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
@@ -14,6 +14,10 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
             catalog,
         )
         self.assertIn("- media-download: Download user-authorized audio or video", catalog)
+        self.assertIn(
+            "- programming_skill: Create standalone program files only inside ORBIT's configured workspace",
+            catalog,
+        )
 
     def test_load_skill_returns_full_document(self):
         content = load_skill("web-search")
@@ -30,6 +34,21 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"outtmpl": "%(id)s.%(ext)s"', content)
         self.assertIn('"noprogress": True', content)
 
+    def test_programming_skill_covers_folder_organization_and_verification(self):
+        content = load_skill("programming_skill")
+
+        self.assertIn("one clearly named project folder", content)
+        self.assertIn(r"C:\Users\kanda\orbit_agent\.cache\orbit\workspace", content)
+        self.assertIn("`write_file`", content)
+        self.assertIn("creates missing parent directories", content)
+        self.assertIn("Never use `execute_command`", content)
+        self.assertIn("follow its current layout and conventions", content)
+        self.assertIn("Run the smallest relevant test", content)
+        normalized_content = " ".join(content.split())
+        self.assertIn("all project file and directory changes", normalized_content)
+        self.assertIn("including `localhost`", normalized_content)
+        self.assertIn("do not claim visual validation", normalized_content)
+
     def test_agent_prompt_includes_catalog_and_on_demand_guidance(self):
         instructions = load_agent_instructions()
 
@@ -40,7 +59,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("python_tasks/download.jpg", normalized_instructions)
         self.assertIn("do not make duplicate filesystem or shell checks", normalized_instructions)
         self.assertIn(
-            "Never fall back to `execute_command` to delete files",
+            "Never use `execute_command` or `run_python_task` as a substitute",
             normalized_instructions,
         )
         self.assertIn(
@@ -48,7 +67,11 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
             normalized_instructions,
         )
         self.assertIn(
-            "Never retry directory deletion through `execute_command`",
+            "do not repeat the same call",
+            normalized_instructions,
+        )
+        self.assertIn(
+            "clearly state what failed and stop",
             normalized_instructions,
         )
         self.assertIn(
@@ -65,6 +88,12 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["name"], "web-search")
         self.assertIn("# Web Search", result["instructions"])
+
+    async def test_load_skill_tool_returns_programming_skill(self):
+        result = await _load_skill(LoadSkillInput(name="programming_skill"))
+
+        self.assertEqual(result["name"], "programming_skill")
+        self.assertIn("# Programming Skill", result["instructions"])
 
 
 if __name__ == "__main__":

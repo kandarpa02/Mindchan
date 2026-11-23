@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+from pathlib import Path
+from urllib.request import url2pathname
 from urllib.parse import urlsplit
 
 
@@ -45,5 +47,34 @@ async def validate_public_url(url: str) -> str:
         for address in addresses
     ):
         raise PermissionError("Requests to private, local, or reserved IP addresses are blocked")
+
+    return url
+
+
+async def validate_browser_url(url: str, workspace: Path) -> str:
+    """Allow public HTTP(S) pages and files contained in the workspace."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL: {exc}") from exc
+
+    if parsed.scheme.lower() != "file":
+        return await validate_public_url(url)
+
+    if parsed.netloc:
+        raise ValueError("File URLs must not specify a host")
+
+    try:
+        path = Path(url2pathname(parsed.path)).resolve(strict=True)
+    except (OSError, ValueError) as exc:
+        raise ValueError("File URL must point to an existing workspace file") from exc
+
+    root = workspace.resolve()
+    if not path.is_file():
+        raise ValueError("File URL must point to a file")
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError("Browser file access is limited to the ORBIT workspace") from exc
 
     return url

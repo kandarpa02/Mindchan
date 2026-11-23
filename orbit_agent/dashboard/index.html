@@ -4,19 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Orbit — Chat</title>
+  <title>OrbitAgent</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <div class="app">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <a class="brand" href="/" aria-label="Orbit home"><span class="orbit-mark">O</span><span>ORBIT</span><span class="brand-local">LOCAL</span></a>
       <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
       <div class="side-label">Conversations</div>
       <nav class="chat-list" id="chatList"></nav>
       <div class="sidebar-bottom"><span>●</span> Private on this device</div>
     </aside>
+    <div class="resize-handle" id="sidebarResizer" role="separator" aria-label="Resize conversation sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="420" tabindex="0"></div>
     <main class="center">
       <header class="topbar">
         <div class="top-title" id="chatTitle">New chat</div>
@@ -51,11 +53,15 @@
               <input id="fileInput" type="file" multiple hidden accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml,.log,.toml,.ini,.png,.jpg,.jpeg,.gif,.webp">
               <span class="composer-hint">Attach text or images · Enter to send</span>
             </div>
-            <button class="send-button" id="sendButton" aria-label="Send message">↑</button>
+            <div class="composer-actions">
+              <button class="stop-button hidden" id="stopButton" type="button" aria-label="Stop current response">■ Stop</button>
+              <button class="send-button" id="sendButton" aria-label="Send message">↑</button>
+            </div>
           </div>
         </form>
       </div>
     </main>
+    <div class="resize-handle" id="drawerResizer" role="separator" aria-label="Resize activity sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" tabindex="0"></div>
     <aside class="drawer" id="drawer">
       <div class="drawer-head">
         <div><div class="eyebrow">LIVE TRACE</div><h2>Agent workflow</h2></div>

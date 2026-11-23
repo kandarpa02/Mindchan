@@ -6,7 +6,8 @@ from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
-from .security import validate_public_url
+from ..system import WORKSPACE
+from .security import validate_browser_url
 from .browser_setup import ensure_chromium
 
 
@@ -23,7 +24,7 @@ class BrowserSession:
 
     async def _guard_request(self, route) -> None:
         try:
-            await validate_public_url(route.request.url)
+            await validate_browser_url(route.request.url, WORKSPACE)
         except Exception:
             await route.abort("blockedbyclient")
             return
@@ -67,11 +68,11 @@ class BrowserSession:
 
     async def run(self, args) -> str:
         async with self._lock:
-            if args.action == "navigate":
-                await validate_public_url(args.url)
-
-            page = await self._ensure_page()
             try:
+                if args.action == "navigate":
+                    await validate_browser_url(args.url, WORKSPACE)
+
+                page = await self._ensure_page()
                 if args.action == "navigate":
                     response = await page.goto(args.url, wait_until="domcontentloaded")
                     status = response.status if response else "unknown"
@@ -94,9 +95,6 @@ class BrowserSession:
                     return f"Entered text into: {args.selector}"
 
                 if args.action == "screenshot":
-                    # Import lazily to avoid a cycle: system.py imports this module.
-                    from ..system import WORKSPACE
-
                     screenshot_dir = WORKSPACE / "browser_screenshots"
                     screenshot_dir.mkdir(parents=True, exist_ok=True)
                     filename = f"orbit-{time_ns()}.png"

@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+from collections import OrderedDict
+from dataclasses import dataclass, field
 import json
 import logging
 import os
-import base64
+import re
+import subprocess
+import sys
+import uuid
 import bleach
 import markdown
-import re
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 import keyring
@@ -17,10 +24,12 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from openai.types.responses import ResponseTextDeltaEvent
+from openai.types.responses import ResponseCompletedEvent, ResponseTextDeltaEvent
 
 from .agents.storage import SQLiteStore
 from .agents.workflow import OrbitClient
+from .tools.approval import use_tool_approval_handler
+from .tools.system import resolve_path
 
 logger = logging.getLogger(__name__)
 KEYRING_SERVICE = "orbit-dashboard"
@@ -39,6 +48,8 @@ TEXT_ATTACHMENT_TYPES = {
 IMAGE_ATTACHMENT_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
+MAX_RUN_WORKFLOW_EVENTS = 1000
+MAX_COMPLETED_RUNS = 20
 
 
 class ConfigureRequest(BaseModel):
@@ -67,6 +78,51 @@ class ChatRequest(BaseModel):
 
 class MarkdownRequest(BaseModel):
     content: str = Field(max_length=500_000)
+
+
+class FileActionRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+    action: Literal["open", "reveal", "open_with"]
+
+
+class ToolApprovalDecision(BaseModel):
+    approved: bool
+
+
+@dataclass
+class _PendingToolApproval:
+    approval_id: str
+    tool: str
+    description: str
+    arguments: dict
+    decision: asyncio.Future[bool]
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.approval_id,
+            "tool": self.tool,
+            "description": self.description,
+            "arguments": self.arguments,
+        }
+
+
+@dataclass
+class _ActiveChatRun:
+    subscribers: set[asyncio.Queue[str | None]] = field(default_factory=set)
+    task: asyncio.Task | None = None
+    stopping: bool = False
+    done: bool = False
+    workflow_events: list[dict] = field(default_factory=list)
+    workflow_cursor: int = 0
+    partial_text: str = ""
+    pending_approvals: dict[str, _PendingToolApproval] = field(default_factory=dict)
+
+
+def _record_run_workflow(run: _ActiveChatRun, event: dict) -> None:
+    if len(run.workflow_events) >= MAX_RUN_WORKFLOW_EVENTS:
+        run.workflow_events.pop(0)
+    run.workflow_events.append(event)
+    run.workflow_cursor += 1
 
 
 _MARKDOWN_TAGS = set(bleach.sanitizer.ALLOWED_TAGS) | {
@@ -105,6 +161,30 @@ def render_markdown(content: str) -> str:
 
 def _event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=True)}\n\n"
+
+
+def _perform_file_action(path: Path, action: str) -> None:
+    if os.name == "nt":
+        if action == "open":
+            os.startfile(str(path))
+        elif action == "reveal":
+            subprocess.Popen(["explorer.exe", f"/select,{path}"])
+        else:
+            subprocess.Popen(
+                ["rundll32.exe", "shell32.dll,OpenAs_RunDLL", str(path)]
+            )
+    elif action == "open":
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+    elif action == "reveal":
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path.parent)])
+    else:
+        raise HTTPException(
+            status_code=501,
+            detail="The Open with action is only available on Windows.",
+        )
 
 
 def _decode_attachments(
@@ -219,10 +299,25 @@ def create_app(
             logger.exception("Could not retrieve the saved provider key from the OS credential store")
             credential_error = str(exc)
 
+    active_runs: dict[str, _ActiveChatRun] = {}
+    completed_runs: OrderedDict[str, _ActiveChatRun] = OrderedDict()
+    active_runs_lock = asyncio.Lock()
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        yield
-        store.close()
+        try:
+            yield
+        finally:
+            tasks = [
+                run.task
+                for run in active_runs.values()
+                if run.task is not None and not run.task.done()
+            ]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            store.close()
 
     app = FastAPI(title="Orbit Dashboard", lifespan=lifespan)
     app.add_middleware(
@@ -231,6 +326,7 @@ def create_app(
     )
     app.state.store = store
     app.state.client = None
+    app.state.active_runs = active_runs
     app.state.provider_error = credential_error
     app.state.default_model = (
         saved_provider["model"] if saved_provider is not None else "gpt-4o-mini"
@@ -241,6 +337,33 @@ def create_app(
             api_key=saved_api_key,
             memory=store,
         )
+
+    async def stop_active_run(session_id: str) -> bool:
+        async with active_runs_lock:
+            active_run = active_runs.get(session_id)
+            if (
+                active_run is None
+                or active_run.done
+                or active_run.task is None
+            ):
+                return False
+            should_cancel = not active_run.stopping
+            active_run.stopping = True
+            task = active_run.task
+        if should_cancel:
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return True
+
+    def broadcast_run_event(run: _ActiveChatRun, event: dict) -> None:
+        if event.get("type") == "workflow":
+            _record_run_workflow(run, event)
+        payload = _event(event)
+        for queue in tuple(run.subscribers):
+            queue.put_nowait(payload)
 
     app.mount(
         "/static",
@@ -326,7 +449,74 @@ def create_app(
 
     @app.get("/api/chats")
     async def chats():
-        return {"chats": store.list_chats()}
+        return {
+            "chats": [
+                {
+                    **chat,
+                    "active": (
+                        chat["session_id"] in active_runs
+                        and not active_runs[chat["session_id"]].done
+                    ),
+                }
+                for chat in store.list_chats()
+            ]
+        }
+
+    @app.get("/api/chats/{session_id}/run")
+    async def chat_run_status(
+        session_id: str,
+        after: int = 0,
+        text_after: int = 0,
+    ):
+        run = active_runs.get(session_id) or completed_runs.get(session_id)
+        if run is None:
+            return {
+                "active": False,
+                "workflow_events": [],
+                "workflow_cursor": 0,
+                "partial_text": "",
+                "text_cursor": 0,
+                "pending_approvals": [],
+            }
+        oldest_cursor = run.workflow_cursor - len(run.workflow_events)
+        start = max(after, oldest_cursor)
+        text_start = max(0, min(text_after, len(run.partial_text)))
+        return {
+            "active": not run.done,
+            "workflow_events": run.workflow_events[start - oldest_cursor:],
+            "workflow_cursor": run.workflow_cursor,
+            "partial_text": run.partial_text[text_start:],
+            "text_cursor": len(run.partial_text),
+            "pending_approvals": [
+                approval.as_dict()
+                for approval in run.pending_approvals.values()
+            ],
+        }
+
+    @app.post("/api/chats/{session_id}/approvals/{approval_id}")
+    async def decide_tool_approval(
+        session_id: str,
+        approval_id: str,
+        request: ToolApprovalDecision,
+    ):
+        run = active_runs.get(session_id)
+        if run is None or run.done or run.stopping:
+            raise HTTPException(status_code=404, detail="No active run is awaiting approval.")
+        approval = run.pending_approvals.pop(approval_id, None)
+        if approval is None or approval.decision.done():
+            raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
+
+        outcome = "approved" if request.approved else "denied"
+        broadcast_run_event(
+            run,
+            {
+                "type": "workflow",
+                "state": "complete",
+                "title": f"{approval.tool.replace('_', ' ').capitalize()} {outcome}",
+            },
+        )
+        approval.decision.set_result(request.approved)
+        return {"approved": request.approved}
 
     @app.get("/api/chats/{session_id}/messages")
     async def chat_messages(session_id: str):
@@ -342,12 +532,34 @@ def create_app(
     async def markdown_preview(request: MarkdownRequest):
         return {"html": render_markdown(request.content)}
 
+    @app.post("/api/files/action")
+    async def file_action(request: FileActionRequest):
+        try:
+            path = resolve_path(request.path, operation="read")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Workspace file not found.")
+        try:
+            _perform_file_action(path, request.action)
+        except OSError as exc:
+            logger.exception("Could not perform the requested workspace file action")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not {request.action.replace('_', ' ')} file: {exc}",
+            ) from exc
+        return {"opened": True}
+
     @app.get("/api/chats/{session_id}/context")
     async def chat_context(session_id: str):
         return await store.context_usage(session_id)
 
     @app.delete("/api/chats/{session_id}")
     async def delete_chat(session_id: str):
+        await stop_active_run(session_id)
+        completed_runs.pop(session_id, None)
         await store.delete_chat(session_id)
         return {"deleted": True}
 
@@ -370,26 +582,84 @@ def create_app(
         if not message:
             raise HTTPException(status_code=422, detail="Message cannot be empty.")
         attachments = _decode_attachments(request.attachments)
-        if request.edit_index is None:
-            store.touch_chat(request.session_id, message)
-            store.save_message(
-                request.session_id,
-                "user",
-                message,
-                attachments=attachments,
-            )
-        else:
-            try:
-                attachments = await store.replace_user_message(
-                    request.session_id,
-                    request.edit_index,
-                    message,
-                    attachments if request.attachments is not None else None,
+        async with active_runs_lock:
+            existing_run = active_runs.get(request.session_id)
+            if existing_run is not None and not existing_run.done:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A response is already running for this conversation.",
                 )
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            active_runs.pop(request.session_id, None)
+            active_run = _ActiveChatRun()
+            active_runs[request.session_id] = active_run
+            completed_runs.pop(request.session_id, None)
+        try:
+            if request.edit_index is None:
+                store.touch_chat(request.session_id, message)
+                store.save_message(
+                    request.session_id,
+                    "user",
+                    message,
+                    attachments=attachments,
+                )
+            else:
+                try:
+                    attachments = await store.replace_user_message(
+                        request.session_id,
+                        request.edit_index,
+                        message,
+                        attachments if request.attachments is not None else None,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BaseException:
+            async with active_runs_lock:
+                if active_runs.get(request.session_id) is active_run:
+                    active_runs.pop(request.session_id)
+            raise
 
         async def stream():
+            result = None
+            events = None
+            answer_parts = []
+            assistant_saved = False
+            usage = {"input_tokens": 0, "output_tokens": 0}
+            usage_available = False
+
+            async def request_approval(
+                tool: str,
+                arguments: dict,
+                description: str,
+            ) -> bool:
+                approval_id = uuid.uuid4().hex
+                approval = _PendingToolApproval(
+                    approval_id=approval_id,
+                    tool=tool,
+                    description=description,
+                    arguments=arguments,
+                    decision=asyncio.get_running_loop().create_future(),
+                )
+                active_run.pending_approvals[approval_id] = approval
+                broadcast_run_event(
+                    active_run,
+                    {
+                        "type": "workflow",
+                        "state": "active",
+                        "title": f"Waiting for approval: {tool.replace('_', ' ')}",
+                    },
+                )
+                broadcast_run_event(
+                    active_run,
+                    {
+                        "type": "approval_required",
+                        "approval": approval.as_dict(),
+                    },
+                )
+                try:
+                    return await approval.decision
+                finally:
+                    active_run.pending_approvals.pop(approval_id, None)
+
             try:
                 tools_in_progress = {}
                 tool_order = []
@@ -400,17 +670,18 @@ def create_app(
                         "title": "Understanding your message",
                     }
                 )
-                result = await client.chat_box(
-                    request.model,
-                    _agent_input(message, attachments),
-                    session_id=request.session_id,
-                    user_id="dashboard",
-                )
+                with use_tool_approval_handler(request_approval):
+                    result = await client.chat_box(
+                        request.model,
+                        _agent_input(message, attachments),
+                        session_id=request.session_id,
+                        user_id="dashboard",
+                    )
                 text_emitted = False
                 response_stage_sent = False
                 planning_completed = False
-                answer_parts = []
-                async for event in result.stream_events():
+                events = result.stream_events()
+                async for event in events:
                     if event.type == "raw_response_event":
                         if isinstance(event.data, ResponseTextDeltaEvent):
                             if not planning_completed:
@@ -434,6 +705,12 @@ def create_app(
                             text_emitted = True
                             answer_parts.append(event.data.delta)
                             yield _event({"type": "delta", "text": event.data.delta})
+                        elif isinstance(event.data, ResponseCompletedEvent):
+                            response_usage = event.data.response.usage
+                            if response_usage is not None:
+                                usage["input_tokens"] += response_usage.input_tokens
+                                usage["output_tokens"] += response_usage.output_tokens
+                                usage_available = True
                     elif event.type == "agent_updated_stream_event":
                         yield _event(
                             {
@@ -502,14 +779,20 @@ def create_app(
                 if not text_emitted and isinstance(result.final_output, str):
                     answer_parts.append(result.final_output)
                     yield _event({"type": "delta", "text": result.final_output})
-                store.save_message(request.session_id, "assistant", "".join(answer_parts))
+                store.save_message(
+                    request.session_id,
+                    "assistant",
+                    "".join(answer_parts),
+                    usage=usage if usage_available else None,
+                )
+                assistant_saved = True
                 yield _event(
                     {
                         "type": "markdown",
                         "html": render_markdown("".join(answer_parts)),
                     }
                 )
-                usage = await store.context_usage(request.session_id)
+                context = await store.context_usage(request.session_id)
                 yield _event(
                     {
                         "type": "workflow",
@@ -517,18 +800,92 @@ def create_app(
                         "title": "Response complete",
                     }
                 )
-                yield _event({"type": "done", "context": usage})
+                yield _event(
+                    {
+                        "type": "done",
+                        "context": context,
+                        "usage": usage if usage_available else None,
+                    }
+                )
+            except asyncio.CancelledError:
+                if result is not None:
+                    result.cancel()
+                    if events is not None:
+                        async for _ in events:
+                            pass
+                if answer_parts and not assistant_saved:
+                    store.save_message(
+                        request.session_id,
+                        "assistant",
+                        "".join(answer_parts),
+                        usage=usage if usage_available else None,
+                    )
+                raise
             except Exception as exc:
                 logger.exception("Dashboard chat stream failed")
                 yield _event({"type": "error", "message": str(exc)})
 
+        subscriber = asyncio.Queue()
+        active_run.subscribers.add(subscriber)
+
+        async def subscribe():
+            try:
+                while True:
+                    payload = await subscriber.get()
+                    if payload is None:
+                        return
+                    yield payload
+            finally:
+                active_run.subscribers.discard(subscriber)
+
+        async def produce():
+            try:
+                async for payload in stream():
+                    event = json.loads(payload[6:].strip())
+                    if event["type"] == "workflow":
+                        _record_run_workflow(active_run, event)
+                    elif event["type"] == "delta":
+                        active_run.partial_text += event["text"]
+                    for queue in tuple(active_run.subscribers):
+                        queue.put_nowait(payload)
+            finally:
+                if active_run.stopping:
+                    stopped_event = {
+                        "type": "workflow",
+                        "state": "complete",
+                        "title": "Response stopped",
+                    }
+                    _record_run_workflow(active_run, stopped_event)
+                    stopped = _event(
+                        stopped_event
+                    )
+                    for queue in tuple(active_run.subscribers):
+                        queue.put_nowait(stopped)
+                for queue in tuple(active_run.subscribers):
+                    queue.put_nowait(None)
+                active_run.done = True
+                active_run.partial_text = ""
+                async with active_runs_lock:
+                    if active_runs.get(request.session_id) is active_run:
+                        active_runs.pop(request.session_id)
+                        completed_runs[request.session_id] = active_run
+                        completed_runs.move_to_end(request.session_id)
+                        while len(completed_runs) > MAX_COMPLETED_RUNS:
+                            completed_runs.popitem(last=False)
+                    active_run.task = None
+
+        active_run.task = asyncio.create_task(produce())
         return StreamingResponse(
-            stream(),
+            subscribe(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/api/chats/{session_id}/stop")
+    async def stop_chat(session_id: str):
+        return {"stopped": await stop_active_run(session_id)}
 
     return app

@@ -3,6 +3,8 @@
   const state = {
     sessionId: crypto.randomUUID(),
     busy: false,
+    activeSessionId: null,
+    backgroundRunTimer: null,
     model: "gpt-4o-mini",
     messages: [],
     pendingAttachments: [],
@@ -43,10 +45,28 @@
   function setBusy(value) {
     state.busy = value;
     $("sendButton").disabled = value;
+    $("sendButton").classList.toggle("hidden", value);
+    $("stopButton").classList.toggle("hidden", !value);
     $("messageInput").disabled = value;
     $("attachButton").disabled = value;
     $("liveState").classList.toggle("active", value);
     $("liveText").textContent = value ? "Working" : "Ready";
+  }
+  async function stopActiveRun() {
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    $("stopButton").disabled = true;
+    try {
+      const {stopped} = await request(
+        `/api/chats/${encodeURIComponent(sessionId)}/stop`,
+        {method: "POST"},
+      );
+      toast(stopped ? "Response stopped" : "The response has already finished");
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      $("stopButton").disabled = false;
+    }
   }
   function attachmentName(attachment) {
     return attachment.file_name || attachment.name || "Attached file";
@@ -70,6 +90,45 @@
   function setMarkdown(content, html) {
     content.innerHTML = html;
     content.classList.add("markdown");
+    const workspacePath = /^(?:[a-zA-Z]:[\\/])?(?:[\w .-]+[\\/])+[\w .-]+\.[a-zA-Z0-9]{1,10}$/;
+    for (const code of content.querySelectorAll("code")) {
+      if (code.closest("pre") || !workspacePath.test(code.textContent.trim())) continue;
+      const path = code.textContent.trim();
+      const reference = document.createElement("span");
+      reference.className = "file-reference";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "file-path";
+      toggle.textContent = path;
+      toggle.title = "Show file actions";
+      const menu = document.createElement("span");
+      menu.className = "file-menu hidden";
+      for (const [action, label] of [
+        ["open", "Open"],
+        ["reveal", "Show in folder"],
+        ["open_with", "Open with…"],
+      ]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.addEventListener("click", async () => {
+          try {
+            await request("/api/files/action", {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({path, action}),
+            });
+            menu.classList.add("hidden");
+          } catch (error) {
+            toast(error.message);
+          }
+        });
+        menu.appendChild(button);
+      }
+      toggle.addEventListener("click", () => menu.classList.toggle("hidden"));
+      reference.append(toggle, menu);
+      code.replaceWith(reference);
+    }
   }
   function addMessage(role, text, index, attachments = [], html = null) {
     $("welcome").classList.add("hidden");
@@ -81,16 +140,49 @@
     const name = document.createElement("span");
     name.textContent = role === "user" ? "You" : "Orbit";
     label.appendChild(name);
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
     if (role === "user" && index !== undefined) {
-      const actions = document.createElement("div");
-      actions.className = "message-actions";
       const edit = document.createElement("button");
       edit.className = "message-action";
       edit.type = "button";
       edit.textContent = "Edit";
       edit.addEventListener("click", () => beginEdit(index, wrapper));
       actions.appendChild(edit);
-      label.appendChild(actions);
+    } else if (role === "assistant" && index !== undefined) {
+      const copy = document.createElement("button");
+      copy.className = "message-action";
+      copy.type = "button";
+      copy.textContent = "Copy";
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(state.messages[index]?.content || "");
+          toast("Response copied");
+        } catch (error) {
+          toast(`Could not copy response: ${error.message}`);
+        }
+      });
+      const usage = state.messages[index]?.usage;
+      const tokens = document.createElement("button");
+      tokens.className = "message-action token-action";
+      tokens.type = "button";
+      tokens.textContent = tokenActionLabel(usage);
+      tokens.title = usage
+        ? `Input: ${usage.input_tokens.toLocaleString()}, output: ${usage.output_tokens.toLocaleString()}`
+        : "Token usage unavailable";
+      tokens.addEventListener("click", () => {
+        const currentUsage = state.messages[index]?.usage;
+        if (!currentUsage) {
+          toast("Token usage is unavailable for this response.");
+          return;
+        }
+        const total = currentUsage.input_tokens + currentUsage.output_tokens;
+        toast(
+          `Tokens used: ${total.toLocaleString()} `
+          + `(input ${currentUsage.input_tokens.toLocaleString()}, output ${currentUsage.output_tokens.toLocaleString()})`,
+        );
+      });
+      actions.append(copy, tokens);
     }
     const content = document.createElement("div");
     content.className = "message-content";
@@ -99,6 +191,7 @@
     wrapper.append(label, content);
     const chips = attachmentMarkup(attachments);
     if (chips) wrapper.appendChild(chips);
+    if (actions.childElementCount) wrapper.appendChild(actions);
     $("messages").appendChild(wrapper);
     $("messages").scrollTop = $("messages").scrollHeight;
     return content;
@@ -107,6 +200,7 @@
     if (state.busy) return;
     const message = state.messages[index];
     if (!message || message.role !== "user") return;
+    wrapper.querySelector(".message-actions")?.remove();
     const content = wrapper.querySelector(".message-content");
     content.replaceChildren();
     const textarea = document.createElement("textarea");
@@ -138,6 +232,11 @@
     state.messages.forEach((message, index) => {
       addMessage(message.role, message.content, index, message.attachments, message.html);
     });
+  }
+  function tokenActionLabel(usage) {
+    if (!usage) return "Tokens used · —";
+    const total = usage.input_tokens + usage.output_tokens;
+    return `Tokens used · ${total.toLocaleString()}`;
   }
   function addWorkflow(target, event) {
     const empty = target.querySelector(".activity-empty");
@@ -238,6 +337,86 @@
       skills.appendChild(chip);
     }
   }
+  function resolveApprovalCard(card, message) {
+    card.classList.add("approval-resolved");
+    card.querySelector(".approval-state").textContent = message;
+    card.querySelector(".approval-actions")?.remove();
+  }
+  function addApprovalCard(approval) {
+    const existing = document.querySelector(
+      `[data-approval-id="${approval.id}"]`,
+    );
+    if (existing) return existing;
+    const target = state.currentWorkflow || $("activity");
+    target.querySelector(".activity-empty")?.remove();
+
+    const card = document.createElement("section");
+    card.className = "approval-card";
+    card.dataset.approvalId = approval.id;
+    const heading = document.createElement("strong");
+    heading.textContent = `Orbit wants to ${approval.tool.replace(/_/g, " ")}`;
+    const note = document.createElement("p");
+    note.textContent = [
+      approval.description,
+      "Approval applies once; it does not elevate Windows access or override Orbit's path and network restrictions.",
+    ].filter(Boolean).join(" ");
+    const details = document.createElement("pre");
+    details.className = "approval-details";
+    details.textContent = JSON.stringify(approval.arguments, null, 2);
+    const status = document.createElement("div");
+    status.className = "approval-state";
+    status.setAttribute("role", "status");
+    status.textContent = "Waiting for your decision";
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.textContent = "Approve once";
+    const deny = document.createElement("button");
+    deny.type = "button";
+    deny.textContent = "Deny";
+    actions.append(approve, deny);
+    card.append(heading, note, details, status, actions);
+
+    const decide = async (approved) => {
+      approve.disabled = true;
+      deny.disabled = true;
+      try {
+        await request(
+          `/api/chats/${encodeURIComponent(state.sessionId)}`
+            + `/approvals/${encodeURIComponent(approval.id)}`,
+          {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({approved}),
+          },
+        );
+        resolveApprovalCard(
+          card,
+          approved ? "Approved for this action only." : "Denied.",
+        );
+      } catch (error) {
+        showError(error.message);
+        approve.disabled = false;
+        deny.disabled = false;
+      }
+    };
+    approve.addEventListener("click", () => decide(true));
+    deny.addEventListener("click", () => decide(false));
+    target.appendChild(card);
+    return card;
+  }
+  function syncPendingApprovals(approvals) {
+    const pendingIds = new Set(approvals.map((approval) => approval.id));
+    for (const card of document.querySelectorAll(
+      ".approval-card:not(.approval-resolved)",
+    )) {
+      if (!pendingIds.has(card.dataset.approvalId)) {
+        resolveApprovalCard(card, "Resolved in another view.");
+      }
+    }
+    approvals.forEach(addApprovalCard);
+  }
   function beginWorkflow(assistantMessage) {
     const log = document.createElement("div");
     log.className = "workflow-log";
@@ -287,7 +466,7 @@
       row.className = `chat-row${chat.session_id === state.sessionId ? " active" : ""}`;
       const button = document.createElement("button");
       button.className = "chat-link";
-      button.textContent = chat.title;
+      button.textContent = chat.active ? `${chat.title} · Working` : chat.title;
       button.title = chat.title;
       button.addEventListener("click", () => openChat(chat));
       const remove = document.createElement("button");
@@ -311,20 +490,113 @@
     }
   }
   async function openChat(chat) {
+    if (state.busy) return;
     try {
       state.sessionId = chat.session_id;
       $("chatTitle").textContent = chat.title;
-      const [{messages}, context] = await Promise.all([
-        request(`/api/chats/${encodeURIComponent(state.sessionId)}/messages`),
+      const [context, run] = await Promise.all([
         request(`/api/chats/${encodeURIComponent(state.sessionId)}/context`),
+        request(`/api/chats/${encodeURIComponent(state.sessionId)}/run`),
       ]);
+      const {messages} = await request(
+        `/api/chats/${encodeURIComponent(state.sessionId)}/messages`,
+      );
       state.messages = messages;
       renderMessages();
       $("contextUsage").textContent = `~${context.tokens.toLocaleString()} tokens · ${context.items} items`;
       $("activity").innerHTML = '<div class="activity-empty">The agent’s steps will appear here as it works.</div>';
       state.currentWorkflow = null;
+      if (run.active || run.workflow_events.length || run.pending_approvals?.length) {
+        watchBackgroundRun(state.sessionId, run);
+      }
       await loadChats();
     } catch (error) { showError(error.message); }
+  }
+  function watchBackgroundRun(sessionId, snapshot) {
+    let workflowEvents = snapshot.workflow_events.slice();
+    let workflowCursor = snapshot.workflow_cursor;
+    let textCursor = snapshot.text_cursor;
+    let assistantIndex = state.messages.length - 1;
+    if (assistantIndex < 0 || state.messages[assistantIndex].role !== "assistant") {
+      assistantIndex = state.messages.length;
+      state.messages.push({
+        role: "assistant",
+        content: snapshot.partial_text || "",
+        html: null,
+      });
+    } else if (snapshot.active && snapshot.partial_text) {
+      state.messages[assistantIndex].content = snapshot.partial_text;
+      state.messages[assistantIndex].html = null;
+    }
+    renderMessages();
+    const answer = $("messages")
+      .querySelector(`[data-message-index="${assistantIndex}"] .message-content`);
+    const replayWorkflow = () => {
+      beginWorkflow(answer);
+      workflowEvents.forEach(recordWorkflow);
+    };
+    if (workflowEvents.length) replayWorkflow();
+    syncPendingApprovals(snapshot.pending_approvals || []);
+    if (!snapshot.active) return;
+
+    state.activeSessionId = sessionId;
+    setBusy(true);
+    if (!workflowEvents.length) {
+      $("activity").innerHTML = '<div class="activity-empty">This response is continuing in the background.</div>';
+    }
+    const checkRun = async () => {
+      try {
+        const update = await request(
+          `/api/chats/${encodeURIComponent(sessionId)}/run?after=${workflowCursor}&text_after=${textCursor}`,
+        );
+        if (state.sessionId !== sessionId) return;
+        update.workflow_events.forEach((event) => {
+          workflowEvents.push(event);
+          recordWorkflow(event);
+        });
+        syncPendingApprovals(update.pending_approvals || []);
+        workflowCursor = update.workflow_cursor;
+        if (update.partial_text) {
+          state.messages[assistantIndex].content += update.partial_text;
+          state.messages[assistantIndex].html = null;
+          answer.textContent += update.partial_text;
+        }
+        textCursor = update.text_cursor;
+        if (update.active) {
+          state.backgroundRunTimer = setTimeout(checkRun, 1500);
+          return;
+        }
+        const [{messages}, context] = await Promise.all([
+          request(`/api/chats/${encodeURIComponent(sessionId)}/messages`),
+          request(`/api/chats/${encodeURIComponent(sessionId)}/context`),
+        ]);
+        if (state.sessionId !== sessionId) return;
+        state.messages = messages;
+        renderMessages();
+        const completedAssistantIndex = state.messages
+          .map((message) => message.role)
+          .lastIndexOf("assistant");
+        if (completedAssistantIndex >= 0) {
+          const completedAnswer = $("messages")
+            .querySelector(`[data-message-index="${completedAssistantIndex}"] .message-content`);
+          replayWorkflowFor(completedAnswer, workflowEvents);
+        }
+        $("contextUsage").textContent = `~${context.tokens.toLocaleString()} tokens · ${context.items} items`;
+        state.activeSessionId = null;
+        setBusy(false);
+        await Promise.all([loadChats(), loadMemories()]);
+        toast("Background response is ready");
+      } catch (error) {
+        showError(error.message);
+        state.activeSessionId = null;
+        setBusy(false);
+      }
+    };
+    state.backgroundRunTimer = setTimeout(checkRun, 1500);
+  }
+  function replayWorkflowFor(answer, events) {
+    beginWorkflow(answer);
+    events.forEach(recordWorkflow);
   }
   async function loadMemories() {
     const {memories} = await request("/api/memories");
@@ -474,10 +746,11 @@
       ) userMessageState.html = html;
     }).catch((error) => showError(`Could not format the message: ${error.message}`));
     clearPendingAttachments();
+    state.activeSessionId = messageSessionId;
     setBusy(true);
     try {
       const body = {
-        session_id: state.sessionId,
+        session_id: messageSessionId,
         message,
         model: $("modelSelect").value || state.model,
         attachments: retainedAttachments,
@@ -511,12 +784,22 @@
             $("messages").scrollTop = $("messages").scrollHeight;
           } else if (event.type === "workflow") {
             recordWorkflow(event);
+          } else if (event.type === "approval_required") {
+            addApprovalCard(event.approval);
           } else if (event.type === "markdown") {
             setMarkdown(answer, event.html);
             state.messages[assistantIndex].html = event.html;
           } else if (event.type === "done") {
             const {tokens, items} = event.context;
             $("contextUsage").textContent = `~${tokens.toLocaleString()} tokens · ${items} items`;
+            const usage = event.usage;
+            if (usage) {
+              state.messages[assistantIndex].usage = usage;
+              const tokenButton = answer.parentElement.querySelector(".token-action");
+              tokenButton.textContent = tokenActionLabel(usage);
+              tokenButton.title =
+                `Input: ${usage.input_tokens.toLocaleString()}, output: ${usage.output_tokens.toLocaleString()}`;
+            }
           } else if (event.type === "error") {
             showError(event.message);
             recordWorkflow({state: "error", title: "The agent could not complete this turn"});
@@ -528,11 +811,13 @@
       showError(error.message);
       recordWorkflow({state: "error", title: error.message});
     } finally {
+      if (state.activeSessionId === messageSessionId) state.activeSessionId = null;
       setBusy(false);
       $("messageInput").focus();
     }
   }
   function startNewChat() {
+    if (state.busy) return;
     state.sessionId = crypto.randomUUID();
     state.messages = [];
     state.currentWorkflow = null;
@@ -600,6 +885,7 @@
     event.target.style.height = `${Math.min(event.target.scrollHeight, 180)}px`;
   });
   $("attachButton").addEventListener("click", () => $("fileInput").click());
+  $("stopButton").addEventListener("click", stopActiveRun);
   $("fileInput").addEventListener("change", (event) => {
     const files = Array.from(event.target.files);
     event.target.value = "";
@@ -623,8 +909,69 @@
       });
     } catch (error) { toast(error.message); }
   });
+  const app = document.querySelector(".app");
+  const sidebarResizer = $("sidebarResizer");
+  const drawerResizer = $("drawerResizer");
+  const sidebarWidth = Math.max(200, Math.min(420, Number(localStorage.getItem("orbit-sidebar-width")) || 252));
+  const drawerWidth = Math.max(220, Math.min(460, Number(localStorage.getItem("orbit-drawer-width")) || 296));
+  app.style.setProperty("--sidebar-width", `${sidebarWidth}px`);
+  app.style.setProperty("--drawer-width", `${drawerWidth}px`);
+  function resizePanel(handle, side) {
+    let startX = 0;
+    let startWidth = 0;
+    const widthKey = side === "left" ? "orbit-sidebar-width" : "orbit-drawer-width";
+    const minimum = side === "left" ? 200 : 220;
+    const maximum = side === "left" ? 420 : 460;
+    const property = side === "left" ? "--sidebar-width" : "--drawer-width";
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      startX = event.clientX;
+      startWidth = side === "left"
+        ? $("sidebar").getBoundingClientRect().width
+        : $("drawer").getBoundingClientRect().width;
+      handle.setPointerCapture(event.pointerId);
+      document.body.classList.add("resizing");
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      const delta = event.clientX - startX;
+      const proposed = side === "left" ? startWidth + delta : startWidth - delta;
+      const oppositeWidth = side === "left"
+        ? $("drawer").getBoundingClientRect().width
+        : $("sidebar").getBoundingClientRect().width;
+      const availableMaximum = window.innerWidth - 420 - oppositeWidth - 12;
+      const width = Math.max(minimum, Math.min(maximum, availableMaximum, proposed));
+      app.style.setProperty(property, `${width}px`);
+      handle.setAttribute("aria-valuenow", String(Math.round(width)));
+      localStorage.setItem(widthKey, String(Math.round(width)));
+    });
+    const stopResizing = () => document.body.classList.remove("resizing");
+    handle.addEventListener("pointerup", stopResizing);
+    handle.addEventListener("pointercancel", stopResizing);
+    handle.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const direction = (event.key === "ArrowRight" ? 1 : -1) * (side === "left" ? 1 : -1);
+      const current = side === "left"
+        ? $("sidebar").getBoundingClientRect().width
+        : $("drawer").getBoundingClientRect().width;
+      const oppositeWidth = side === "left"
+        ? $("drawer").getBoundingClientRect().width
+        : $("sidebar").getBoundingClientRect().width;
+      const availableMaximum = window.innerWidth - 420 - oppositeWidth - 12;
+      const width = Math.max(minimum, Math.min(maximum, availableMaximum, current + direction * 10));
+      app.style.setProperty(property, `${width}px`);
+      handle.setAttribute("aria-valuenow", String(Math.round(width)));
+      localStorage.setItem(widthKey, String(Math.round(width)));
+    });
+  }
+  resizePanel(sidebarResizer, "left");
+  resizePanel(drawerResizer, "right");
   $("drawerToggle").addEventListener("click", () => {
-    $("drawer").classList.toggle("collapsed");
+    const collapsed = $("drawer").classList.toggle("collapsed");
+    app.classList.toggle("drawer-collapsed", collapsed);
+    drawerResizer.classList.toggle("hidden", collapsed);
   });
   $("settingsButton").addEventListener("click", () => {
     $("baseUrl").value = state.baseUrl || $("baseUrl").value;

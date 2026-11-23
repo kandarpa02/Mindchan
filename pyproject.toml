@@ -41,5 +41,5 @@ include = ["orbit_agent*", "skills*"]
 exclude = ["workspace*"]
 
 [tool.setuptools.package-data]
-orbit_agent = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "prompts/*.md"]
+orbit_agent = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "dashboard/*.svg", "prompts/*.md"]
 skills = ["**/*.md"]

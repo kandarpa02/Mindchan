@@ -1,35 +1,70 @@
 from __future__ import annotations
 import json
+import logging
+from collections.abc import Awaitable, Callable
 from pydantic import BaseModel
 from agents import FunctionTool
-from typing import Any
+from typing import Any, TypeVar
 
+from .approval import request_tool_approval
 from .system import (
-    ReadFileArgs, read_file, 
-    WriteFileArgs, write_file, 
+    WORKSPACE,
+    ReadFileArgs, read_file,
+    WriteFileArgs, write_file,
+    CreateDirectoryArgs, create_directory,
     DeleteFileArgs, delete_file,
     DeleteDirectoryArgs, delete_directory,
     SearchFilesArgs, search_files,
-    ListDirectoryArgs, list_directory, 
-    ExecuteCommandArgs, execute_command, 
-    PatchFileArgs, patch_file, 
-    ProcessManageArgs, process_manage)
+    ListDirectoryArgs, list_directory,
+    ExecuteCommandArgs, execute_command,
+    PatchFileArgs, patch_file,
+    ProcessManageArgs, process_manage,
+    is_inside, readable_roots, resolve_path,
+)
 from .python_task import PythonTaskArgs, run_python_task
+
+ArgsT = TypeVar("ArgsT", bound=BaseModel)
+logger = logging.getLogger(__name__)
 
 
 def create_tool(
     name: str,
     description: str,
-    schema: type[BaseModel],
-    handler,
-    output_schema=None,
+    schema: type[ArgsT],
+    handler: Callable[[ArgsT], Awaitable[Any]],
+    output_schema: dict[str, Any] | None = None,
+    requires_approval: bool | Callable[[ArgsT], bool] = False,
 ) -> FunctionTool:
 
-    async def invoke(ctx: Any, raw_arguments: str) -> str:
-        args = schema.model_validate_json(raw_arguments)
-        result = await handler(args)
-
-        return json.dumps(result)
+    async def invoke(_ctx: Any, raw_arguments: str) -> str:
+        try:
+            args = schema.model_validate_json(raw_arguments)
+            should_request_approval = (
+                requires_approval(args)
+                if callable(requires_approval)
+                else requires_approval
+            )
+            if should_request_approval:
+                if not await request_tool_approval(
+                    name,
+                    args.model_dump(mode="json"),
+                    description,
+                ):
+                    return json.dumps(
+                        f"User denied this {name.replace('_', ' ')} action."
+                    )
+            result = await handler(args)
+            return json.dumps(result)
+        except Exception as exc:
+            logger.exception("Tool %s failed", name)
+            detail = str(exc).strip() or "No additional error details were provided."
+            return json.dumps(
+                f"Tool '{name}' failed ({type(exc).__name__}): {detail} "
+                "The requested action did not complete. Do not retry the same "
+                "operation; try one supported alternative only if it preserves "
+                "the user's intent and permissions. Otherwise explain this "
+                "blocker clearly and stop."
+            )
 
     return FunctionTool(
         name=name,
@@ -53,13 +88,31 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             ReadFileArgs,
             read_file,
+            requires_approval=lambda args: _requires_external_read(args.path),
         ),
 
         create_tool(
             "write_file",
-            "Create or overwrite a file inside the ORBIT workspace only.",
+            (
+                "Create or overwrite a file inside the ORBIT workspace only. "
+                "Use this tool for file creation or full-file changes; it "
+                "creates any missing parent directories."
+            ),
             WriteFileArgs,
             write_file,
+            requires_approval=True,
+        ),
+
+        create_tool(
+            "create_directory",
+            (
+                "Create a directory and any missing parent directories inside "
+                "the ORBIT workspace only. Use this instead of execute_command "
+                "or shell commands for directory creation."
+            ),
+            CreateDirectoryArgs,
+            create_directory,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -72,6 +125,7 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             DeleteFileArgs,
             delete_file,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -87,6 +141,7 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             DeleteDirectoryArgs,
             delete_directory,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -98,6 +153,7 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             SearchFilesArgs,
             search_files,
+            requires_approval=_has_external_read_roots,
         ),
 
         create_tool(
@@ -108,6 +164,7 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             ListDirectoryArgs,
             list_directory,
+            requires_approval=lambda args: _requires_external_read(args.path),
         ),
 
         create_tool(
@@ -115,6 +172,7 @@ def get_system_tools() -> list[FunctionTool]:
             "Replace one exact occurrence of text in a workspace file. External files cannot be patched.",
             PatchFileArgs,
             patch_file,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -127,10 +185,14 @@ def get_system_tools() -> list[FunctionTool]:
                 "must exist on the host. The command argument must be an "
                 "array of argv strings, such as ['ls', '-la', 'python_tasks'], "
                 "not one shell-command string. Use delete_file for workspace "
-                "file deletion."
+                "file deletion. Use write_file, patch_file, delete_file, "
+                "create_directory, and delete_directory for all workspace "
+                "file and directory changes; execute_command is for running "
+                "programs and checks, not filesystem changes."
             ),
             ExecuteCommandArgs,
             execute_command,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -145,12 +207,15 @@ def get_system_tools() -> list[FunctionTool]:
                 "persistent ORBIT workspace's python_tasks directory; use "
                 "relative filenames there without a python_tasks/ prefix. "
                 "File tools resolve relative paths from the main workspace, "
-                "so use python_tasks/<filename> with them. Use for external "
-                "tasks not covered by a dedicated tool, such as downloading "
-                "accessible media."
+                "so use python_tasks/<filename> with them. Do not use this "
+                "tool to create, edit, or delete workspace project files; use "
+                "the dedicated filesystem tools. Use for external tasks not "
+                "covered by a dedicated tool, such as downloading accessible "
+                "media."
             ),
             PythonTaskArgs,
             run_python_task,
+            requires_approval=True,
         ),
 
         create_tool(
@@ -161,8 +226,22 @@ def get_system_tools() -> list[FunctionTool]:
             ),
             ProcessManageArgs,
             process_manage,
+            requires_approval=lambda args: args.action in {"start", "stop"},
         ),
     ]
+
+
+def _requires_external_read(path: str) -> bool:
+    try:
+        resolved = resolve_path(path, operation="read")
+    except (OSError, ValueError):
+        return False
+    return not is_inside(resolved, WORKSPACE.resolve())
+
+
+def _has_external_read_roots(_: BaseModel) -> bool:
+    workspace = WORKSPACE.resolve()
+    return any(not is_inside(root.resolve(), workspace) for root in readable_roots())
 
 
 from .web.browser_service import browser_action
@@ -198,7 +277,9 @@ def get_web_tools():
                 "Control ORBIT's persistent headless Playwright browser. "
                 "Actions: navigate (url), snapshot, click (selector), type "
                 "(selector and text), screenshot, execute (page-scoped JavaScript "
-                "expression). The browser persists across tool calls. "
+                "expression). Navigation supports public HTTP(S) URLs and files "
+                "inside ORBIT's workspace; local/private network hosts remain blocked. "
+                "The browser persists across tool calls. "
                 "JavaScript runs only in the current webpage, not in Python or a shell."
             ),
             BrowserArgs,

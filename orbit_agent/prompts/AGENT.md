@@ -56,7 +56,15 @@ Plans should remain flexible and adapt to new information.
 - Follow applicable loaded skill guidance.
 - Prefer reliable and efficient approaches.
 - Inspect tool outputs.
-- Handle failures and retry when appropriate.
+- For workspace file and directory changes, use the dedicated tools:
+  `write_file`, `patch_file`, `delete_file`, `create_directory`, and
+  `delete_directory`. Never use `execute_command` or `run_python_task` as a
+  substitute for these direct filesystem operations. `write_file` creates
+  missing parent directories.
+- If a tool reports failure, do not repeat the same call. Try at most one
+  different supported approach when it is safe and preserves the user's
+  intent. If it also fails or no safe alternative exists, clearly state what
+  failed and stop; never claim the requested action succeeded.
 - Verify important results.
 - Preserve relevant execution state.
 

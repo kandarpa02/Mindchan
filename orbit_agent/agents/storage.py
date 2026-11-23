@@ -99,10 +99,26 @@ class SQLiteStore(StorageProvider):
                     session_id TEXT NOT NULL,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    usage_input_tokens INTEGER,
+                    usage_output_tokens INTEGER
                 )
                 """
             )
+            message_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(dashboard_messages)"
+                ).fetchall()
+            }
+            if "usage_input_tokens" not in message_columns:
+                connection.execute(
+                    "ALTER TABLE dashboard_messages ADD COLUMN usage_input_tokens INTEGER"
+                )
+            if "usage_output_tokens" not in message_columns:
+                connection.execute(
+                    "ALTER TABLE dashboard_messages ADD COLUMN usage_output_tokens INTEGER"
+                )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS dashboard_attachments (
@@ -215,16 +231,29 @@ class SQLiteStore(StorageProvider):
         role: str,
         content: str,
         attachments: list[dict] | None = None,
+        usage: dict[str, int] | None = None,
     ) -> int:
         if role not in {"user", "assistant"}:
             raise ValueError(f"Unsupported dashboard message role: {role}")
+        if usage is not None and role != "assistant":
+            raise ValueError("Token usage can only be saved for assistant messages.")
         with self._connection() as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO dashboard_messages (session_id, role, content, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO dashboard_messages (
+                    session_id, role, content, created_at,
+                    usage_input_tokens, usage_output_tokens
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (session_id, role, content, datetime.now(timezone.utc).isoformat()),
+                (
+                    session_id,
+                    role,
+                    content,
+                    datetime.now(timezone.utc).isoformat(),
+                    usage.get("input_tokens") if usage is not None else None,
+                    usage.get("output_tokens") if usage is not None else None,
+                ),
             )
             message_id = cursor.lastrowid
             for attachment in attachments or []:
@@ -247,7 +276,8 @@ class SQLiteStore(StorageProvider):
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT id, role, content FROM dashboard_messages
+                SELECT id, role, content, usage_input_tokens, usage_output_tokens
+                FROM dashboard_messages
                 WHERE session_id = ? ORDER BY id
                 """,
                 (session_id,),
@@ -261,13 +291,17 @@ class SQLiteStore(StorageProvider):
                     """,
                     (row["id"],),
                 ).fetchall()
-                messages.append(
-                    {
-                        "role": row["role"],
-                        "content": row["content"],
-                        "attachments": [dict(item) for item in attachments],
+                message = {
+                    "role": row["role"],
+                    "content": row["content"],
+                    "attachments": [dict(item) for item in attachments],
+                }
+                if row["usage_input_tokens"] is not None:
+                    message["usage"] = {
+                        "input_tokens": row["usage_input_tokens"],
+                        "output_tokens": row["usage_output_tokens"] or 0,
                     }
-                )
+                messages.append(message)
         return messages
 
     async def replace_user_message(

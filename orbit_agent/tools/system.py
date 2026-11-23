@@ -104,15 +104,6 @@ ALLOWED_COMMANDS = {
     "which",
     "where",
     "tree",
-    "mkdir",
-    "touch",
-    "cp",
-    "mv",
-    "rm",
-    "rmdir",
-    "del",
-    "copy",
-    "move",
 
     # System utilities
     "whoami",
@@ -137,6 +128,18 @@ ALLOWED_COMMANDS = {
     # Documentation
     "mkdocs",
     "sphinx-build",
+}
+
+FILESYSTEM_MUTATION_COMMANDS = {
+    "mkdir",
+    "touch",
+    "cp",
+    "mv",
+    "rm",
+    "rmdir",
+    "del",
+    "copy",
+    "move",
 }
 
 
@@ -240,6 +243,10 @@ class WriteFileArgs(BaseModel):
     content: str
 
 
+class CreateDirectoryArgs(BaseModel):
+    path: str
+
+
 class DeleteFileArgs(BaseModel):
     path: str
 
@@ -300,6 +307,18 @@ async def write_file(args: WriteFileArgs) -> str:
     )
 
     return f"Successfully wrote {path.relative_to(WORKSPACE)}"
+
+
+async def create_directory(args: CreateDirectoryArgs) -> str:
+    path = resolve_path(args.path, operation="write")
+
+    if path.exists():
+        if path.is_dir():
+            return f"Directory already exists: {path.relative_to(WORKSPACE)}"
+        return f"Cannot create directory; a file already exists at {path}"
+
+    await asyncio.to_thread(path.mkdir, parents=True, exist_ok=True)
+    return f"Created directory: {path.relative_to(WORKSPACE)}"
 
 
 async def delete_file(args: DeleteFileArgs) -> str:
@@ -496,6 +515,13 @@ def validate_command(command: list[str]) -> None:
     if executable.endswith(".exe"):
         executable = executable[:-4]
 
+    if executable in FILESYSTEM_MUTATION_COMMANDS:
+        raise PermissionError(
+            f"Command '{executable}' cannot be used to change workspace files "
+            "or directories. Use write_file, patch_file, delete_file, "
+            "create_directory, or delete_directory instead."
+        )
+
     if executable not in ALLOWED_COMMANDS:
         raise PermissionError(
             f"Command '{executable}' is not allowed."
@@ -526,12 +552,19 @@ async def execute_command(args: ExecuteCommandArgs) -> str:
     # and many other allowed programs can access or modify paths outside
     # WORKSPACE. Use OS-level sandboxing / a restricted helper process
     # before treating external system paths as technically read-only.
-    process = await asyncio.create_subprocess_exec(
-        *args.command,
-        cwd=WORKSPACE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args.command,
+            cwd=WORKSPACE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Executable '{args.command[0]}' was not found on this host. "
+            "Use an installed command, or use the dedicated ORBIT filesystem "
+            "tools for workspace changes."
+        ) from exc
 
     try:
         output, _ = await asyncio.wait_for(
@@ -549,10 +582,12 @@ async def execute_command(args: ExecuteCommandArgs) -> str:
         errors="replace",
     )
 
-    return (
-        f"Exit code: {process.returncode}\n"
-        f"{trim_output(result)}"
+    status = (
+        f"Command failed with exit code {process.returncode}"
+        if process.returncode
+        else "Command completed with exit code 0"
     )
+    return f"{status}\n{trim_output(result)}"
 
 
 # ============================================================

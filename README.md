@@ -37,7 +37,17 @@ credential manager and reused on restart. The dashboard also supports editing
 and resending user messages, deleting chats and memories, and attaching text
 files or images to a message. Its desktop-first interface uses a true-black
 OLED palette, San Francisco with system-font fallbacks, and sanitized Markdown
-rendering for chat messages.
+rendering for chat messages. Response file paths can be opened or revealed in
+the workspace, both sidebars can be resized, and assistant messages include
+copy and provider token-usage actions. Active runs continue in the dashboard
+process if the browser disconnects; reopen the conversation to follow progress.
+Use Stop in the composer to cancel a run.
+
+Sensitive tool actions pause for a one-time approval in the dashboard. Orbit
+shows the exact tool arguments before proceeding; denying the request prevents
+that action. Approvals do not grant Windows/UAC privileges, bypass Orbit's
+workspace or network restrictions, or make host commands and Python tasks
+OS-sandboxed. Requests to local or private browser addresses remain blocked.
 
 The dashboard binds to `127.0.0.1` by default. Keep it on localhost unless you
 have separately secured access to the machine.
