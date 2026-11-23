@@ -6,10 +6,11 @@ import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from openai.types.responses import ResponseCompletedEvent
+from openai.types.model import Model
 
 from orbit_agent.dashboard import (
     ChatRequest,
@@ -18,6 +19,8 @@ from orbit_agent.dashboard import (
     render_markdown,
 )
 from orbit_agent.agents.storage import SQLiteStore
+from orbit_agent.agents.workflow import OrbitClient
+from orbit_agent.prompts.base import load_agent_instructions
 from orbit_agent.tools.approval import request_tool_approval
 from openai.types.responses import ResponseTextDeltaEvent
 
@@ -61,6 +64,12 @@ class FakeClient:
             self.last_input,
             self.events,
         )
+
+    async def list_models(self):
+        return [
+            {"id": "test-model", "context_window": 65536},
+            {"id": "unknown-model", "context_window": None},
+        ]
 
 
 class CancellableRun:
@@ -112,6 +121,87 @@ class FakeCredentials:
 
 
 class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_usage_breaks_down_instructions_skills_prompt_and_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(Path(directory) / "dashboard.sqlite3")
+            session = store.get_session("context-chat", "dashboard")
+            prior_items = [
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer"},
+            ]
+            prompt = {"role": "user", "content": "Current question"}
+            skill_instructions = "Loaded skill instructions"
+            await session.add_items(
+                [
+                    *prior_items,
+                    prompt,
+                    {
+                        "type": "function_call",
+                        "name": "load_skill",
+                        "call_id": "skill-1",
+                        "arguments": '{"name":"web_search"}',
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "skill-1",
+                        "output": json.dumps(
+                            {
+                                "name": "web_search",
+                                "instructions": skill_instructions,
+                            }
+                        ),
+                    },
+                    {"role": "assistant", "content": "Current answer"},
+                ]
+            )
+
+            usage = await store.context_usage("context-chat")
+            categories = usage["categories"]
+
+            self.assertEqual(
+                categories["agent_instructions"],
+                (len(load_agent_instructions(include_memory_instructions=True)) + 3) // 4,
+            )
+            self.assertEqual(categories["skills"], (len(skill_instructions) + 3) // 4)
+            self.assertEqual(categories["prompt"], (len(str(prompt)) + 3) // 4)
+            self.assertEqual(
+                categories["history"],
+                (sum(len(str(item)) for item in prior_items) + 3) // 4,
+            )
+            self.assertEqual(usage["tokens"], sum(categories.values()))
+            store.close()
+
+    async def test_model_listing_reads_optional_context_window_metadata(self):
+        models = [
+            Model(
+                id="known-model",
+                created=0,
+                object="model",
+                owned_by="provider",
+                context_window=32768,
+            ),
+            Model(
+                id="unknown-model",
+                created=0,
+                object="model",
+                owned_by="provider",
+            ),
+        ]
+        client = object.__new__(OrbitClient)
+        client.client = SimpleNamespace(
+            models=SimpleNamespace(
+                list=AsyncMock(return_value=SimpleNamespace(data=models))
+            )
+        )
+
+        self.assertEqual(
+            await client.list_models(),
+            [
+                {"id": "known-model", "context_window": 32768},
+                {"id": "unknown-model", "context_window": None},
+            ],
+        )
+
     def test_markdown_supports_common_syntax_and_removes_unsafe_markup(self):
         rendered = render_markdown(
             "# A title\n\n**Bold** and `inline`.\n\n"
@@ -290,6 +380,18 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 app.state.client = fake_client
+                app.state.default_model = "test-model"
+                model_response = client.get("/api/models")
+                self.assertEqual(
+                    model_response.json(),
+                    {
+                        "models": ["test-model", "unknown-model"],
+                        "context_windows": {
+                            "test-model": 65536,
+                            "unknown-model": None,
+                        },
+                    },
+                )
                 response = client.post(
                     "/api/chat",
                     json={
@@ -307,6 +409,8 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Web complete", response.text)
                 self.assertIn("Found three useful pages", response.text)
                 self.assertIn('"type": "done"', response.text)
+                self.assertIn('"context_window": 65536', response.text)
+                self.assertIn('"agent_instructions":', response.text)
                 self.assertIn(
                     '"usage": {"input_tokens": 17, "output_tokens": 6}',
                     response.text,
@@ -332,6 +436,8 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_client.last_input, "Hello")
                 self.assertIn("/static/app.css", client.get("/").text)
                 self.assertIn("<title>OrbitAgent</title>", client.get("/").text)
+                self.assertIn('id="contextBar"', client.get("/").text)
+                self.assertIn('id="contextLegend"', client.get("/").text)
                 self.assertEqual(client.get("/static/app.js").status_code, 200)
                 favicon = client.get("/static/favicon.svg")
                 self.assertEqual(favicon.status_code, 200)
@@ -411,6 +517,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             )
             status = await status_route.endpoint(session_id="cancel-chat")
             self.assertTrue(status["active"])
+            self.assertIsInstance(status["started_at"], (int, float))
             self.assertEqual(status["partial_text"], "Partial answer")
             self.assertTrue(
                 any(event["title"] == "Writing response" for event in status["workflow_events"])
@@ -421,6 +528,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("cancel-chat", app.state.active_runs)
             status = await status_route.endpoint(session_id="cancel-chat")
             self.assertFalse(status["active"])
+            self.assertIsInstance(status["started_at"], (int, float))
             self.assertEqual(status["partial_text"], "")
             self.assertGreaterEqual(status["workflow_cursor"], 4)
             self.assertEqual(status["workflow_events"][-1]["title"], "Response complete")

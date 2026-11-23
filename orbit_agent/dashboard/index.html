@@ -23,7 +23,6 @@
       <header class="topbar">
         <div class="top-title" id="chatTitle">New chat</div>
         <div class="top-actions">
-          <span class="context" id="contextUsage">Context —</span>
           <select class="model-select" id="modelSelect" aria-label="Model"></select>
           <button class="icon-button" id="drawerToggle" title="Toggle activity drawer" aria-label="Toggle activity drawer">☷</button>
           <button class="icon-button" id="settingsButton" title="LLM connection settings" aria-label="LLM connection settings">⚙</button>
@@ -66,6 +65,14 @@
       <div class="drawer-head">
         <div><div class="eyebrow">LIVE TRACE</div><h2>Agent workflow</h2></div>
         <div class="live" id="liveState"><span class="live-dot"></span><span id="liveText">Ready</span></div>
+      </div>
+      <div class="section-label">Context window</div>
+      <div class="context-widget" id="contextWidget" title="Token counts are estimates based on roughly four characters per token. Context-window limits are shown only when the provider exposes them.">
+        <div class="context-summary" id="contextUsage">Estimated context —</div>
+        <div class="context-meter-row">
+          <div class="context-bar" id="contextBar" role="img" aria-label="Context estimates unavailable"></div>
+          <div class="context-legend" id="contextLegend"></div>
+        </div>
       </div>
       <div class="section-label">This turn</div>
       <div class="activity" id="activity"><div class="activity-empty">The agent's steps will appear here as it works.</div></div>

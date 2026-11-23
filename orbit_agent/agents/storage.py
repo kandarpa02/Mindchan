@@ -1,12 +1,22 @@
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 import sqlite3
 from agents import Session, SQLiteSession
 from agents.items import TResponseInputItem
+
+from ..prompts.base import load_agent_instructions
+
+
+def _as_mapping(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, Mapping):
+        return value
+    return None
 
 
 class StorageProvider(ABC):
@@ -425,13 +435,74 @@ class SQLiteStore(StorageProvider):
                 (session_id,),
             )
 
-    async def context_usage(self, session_id: str, user_id: str = "dashboard") -> dict[str, int]:
+    async def context_usage(
+        self,
+        session_id: str,
+        user_id: str = "dashboard",
+    ) -> dict[str, int | dict[str, int] | None]:
         items = await self.get_session(session_id, user_id).get_items()
-        serialized = [str(item) for item in items]
-        characters = sum(len(item) for item in serialized)
+        current_prompt_index = next(
+            (
+                index
+                for index in range(len(items) - 1, -1, -1)
+                if (item := _as_mapping(items[index])) is not None
+                and item.get("role") == "user"
+            ),
+            None,
+        )
+
+        skill_call_ids = set()
+        skill_result_indexes = set()
+        skill_characters = 0
+        for index, raw_item in enumerate(items):
+            item = _as_mapping(raw_item)
+            if item is None:
+                continue
+            call_id = item.get("call_id")
+            if item.get("type") == "function_call" and item.get("name") == "load_skill":
+                if isinstance(call_id, str):
+                    skill_call_ids.add(call_id)
+            elif (
+                item.get("type") == "function_call_output"
+                and isinstance(call_id, str)
+                and call_id in skill_call_ids
+            ):
+                output = item.get("output")
+                if isinstance(output, str):
+                    try:
+                        output = json.loads(output)
+                    except json.JSONDecodeError:
+                        continue
+                output_data = _as_mapping(output)
+                instructions = output_data.get("instructions") if output_data else None
+                if isinstance(instructions, str):
+                    skill_result_indexes.add(index)
+                    skill_characters += len(instructions)
+
+        history_characters = sum(
+            len(str(item))
+            for index, item in enumerate(items)
+            if (current_prompt_index is None or index < current_prompt_index)
+            and index not in skill_result_indexes
+        )
+        prompt_characters = (
+            len(str(items[current_prompt_index]))
+            if current_prompt_index is not None
+            else 0
+        )
+        instructions = load_agent_instructions(
+            include_memory_instructions=hasattr(self, "add_memory")
+        )
+        categories = {
+            "agent_instructions": (len(instructions) + 3) // 4,
+            "skills": (skill_characters + 3) // 4,
+            "prompt": (prompt_characters + 3) // 4,
+            "history": (history_characters + 3) // 4,
+        }
         return {
             "items": len(items),
-            "tokens": (characters + 3) // 4,
+            "tokens": sum(categories.values()),
+            "categories": categories,
         }
 
     def add_memory(self, user_id: str, content: str) -> dict[str, str | int]:

@@ -1,5 +1,5 @@
 ---
-name: media-download
+name: media_download
 description: Download user-authorized audio or video from accessible URLs with yt-dlp, including merging separate video and audio streams.
 ---
 

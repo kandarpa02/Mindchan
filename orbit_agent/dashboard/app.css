@@ -95,6 +95,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .user .message-content { border: 1px solid #222724; background: #0c0f0d; color: #e0e5e1; }
 .assistant .message-content { padding: 5px 0; color: #dce1dd; }
 .message-actions { display: flex; gap: 4px; opacity: 0; }
+.retry-actions { display: inline-flex; align-items: center; gap: 4px; }
+.retry-status { padding: 3px 6px; color: #aeb5b0; font-size: 10px; }
 .message:hover .message-actions, .message:focus-within .message-actions { opacity: 1; }
 .message-action { padding: 3px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: #aeb5b0; font-size: 11px; }
 .message-action:hover { border-color: var(--line); color: var(--text); }
@@ -103,8 +105,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 230px; padding: 5px 8px; border: 1px solid #252a27; border-radius: 8px; background: #080a09; color: #aab2ab; font-size: 10px; }
 .attachment-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-log { display: grid; gap: 6px; margin: 3px 0 8px; padding: 10px; border: 1px solid #1c211d; border-radius: 12px; background: #050706; }
-.workflow-heading { display: flex; align-items: center; gap: 7px; margin: 0 0 2px; color: #7e897c; font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+.workflow-heading { display: flex; align-items: center; justify-content: space-between; gap: 7px; margin: 0 0 2px; color: #7e897c; font-size: 9px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
 .workflow-heading::before { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); content: ""; }
+.workflow-timer { color: #a6aea7; font-size: 9px; font-weight: 500; letter-spacing: .04em; text-transform: none; }
 .workflow-step { display: grid; grid-template-columns: 17px minmax(0, 1fr); align-items: start; gap: 7px; padding: 5px 2px; color: #a6aea7; font-size: 10px; animation: appear .2s ease-out; }
 .workflow-step.active { color: #e0e7dc; }
 .workflow-step.complete .step-icon { color: var(--accent); }
@@ -146,7 +149,20 @@ body.resizing { cursor: col-resize; user-select: none; }
 .pending-file { display: flex; align-items: center; gap: 6px; max-width: 220px; padding: 5px 7px; border: 1px solid #292f2a; border-radius: 8px; color: #b7c0b7; font-size: 10px; }
 .pending-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pending-file button { border: 0; background: transparent; color: #7d867e; }
-.context { margin-right: 5px; color: #7b847d; font-size: 9px; }
+.context-widget { display: grid; gap: 5px; min-width: 0; margin: 0 3px; color: #a4aca5; font-size: 9px; }
+.context-summary { color: #a4aca5; white-space: nowrap; }
+.context-meter-row { display: flex; align-items: center; gap: 8px; }
+.context-bar { display: flex; flex: 0 0 72px; height: 7px; overflow: hidden; border: 1px solid #252b27; border-radius: 6px; background: #101311; }
+.context-segment { height: 100%; }
+.context-segment.instructions, .context-swatch.instructions { background: #b69aff; }
+.context-segment.skills, .context-swatch.skills { background: #71b9f4; }
+.context-segment.prompt, .context-swatch.prompt { background: #8ed3a3; }
+.context-segment.history, .context-swatch.history { background: #e6b866; }
+.context-bar.over-limit { border-color: #ef8b7f; }
+.context-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: 1; column-gap: 8px; row-gap: 5px; color: #818983; font-size: 8px; line-height: 1.1; }
+.context-key { display: grid; grid-template-columns: 6px minmax(0, 1fr); align-items: center; column-gap: 3px; }
+.context-swatch { width: 6px; height: 6px; border-radius: 2px; }
+.context-value { grid-column: 2; color: #b6bdb7; font-variant-numeric: tabular-nums; }
 .drawer { min-width: 0; padding: 20px 15px; border-left: 1px solid #171a18; background: #030404; overflow-y: auto; scrollbar-color: #242925 transparent; }
 .drawer.collapsed { display: none; }
 .drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 2px 3px 21px; }

@@ -1,5 +1,5 @@
 ---
-name: programming_skill
+name: programming
 description: Create standalone program files only inside ORBIT's configured workspace, keep them together in a project folder, and complete basic-to-moderate coding tasks with focused verification.
 ---
 

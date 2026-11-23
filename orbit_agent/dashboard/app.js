@@ -9,10 +9,21 @@
     messages: [],
     pendingAttachments: [],
     currentWorkflow: null,
+    workflowTimerInterval: null,
+    workflowStartedAt: null,
+    retryJob: null,
     configured: false,
     hasProvider: false,
     baseUrl: "",
+    contextData: null,
+    contextWindows: {},
   };
+  const CONTEXT_CATEGORIES = [
+    {key: "agent_instructions", label: "Agent instructions", color: "instructions"},
+    {key: "skills", label: "Skills", color: "skills"},
+    {key: "prompt", label: "Prompt", color: "prompt"},
+    {key: "history", label: "Prior turns", color: "history"},
+  ];
   const MIME_BY_EXTENSION = {
     txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
     py: "text/x-python", js: "text/javascript", ts: "text/plain", html: "text/plain",
@@ -196,6 +207,209 @@
     $("messages").scrollTop = $("messages").scrollHeight;
     return content;
   }
+  function retryMarkerKey(sessionId) {
+    return `orbit-paused-retry:${sessionId}`;
+  }
+  function isRetryableProviderError(message) {
+    return /upstream provider|routed attempt|fetch failed|ENOTFOUND|ECONNRESET|ETIMEDOUT|\b(?:429|502|503|504)\b/i
+      .test(message);
+  }
+  function retryActions(assistantIndex) {
+    return $("messages")
+      .querySelector(`[data-message-index="${assistantIndex}"] .message-actions`);
+  }
+  function clearRetryActions(assistantIndex) {
+    const actions = retryActions(assistantIndex);
+    actions?.querySelector(".retry-actions")?.remove();
+    if (actions) actions.style.opacity = "";
+  }
+  function addRetryAction(actions, label, handler) {
+    const button = document.createElement("button");
+    button.className = "message-action";
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", handler);
+    actions.appendChild(button);
+  }
+  function showRetryChoices(job) {
+    const actions = retryActions(job.assistantIndex);
+    if (!actions) return;
+    clearRetryActions(job.assistantIndex);
+    actions.style.opacity = "1";
+    const controls = document.createElement("span");
+    controls.className = "retry-actions";
+    const status = document.createElement("span");
+    status.className = "retry-status";
+    if (job.isRetrying) {
+      status.textContent = "Retrying automatically";
+      controls.appendChild(status);
+      addRetryAction(controls, "Pause", () => pauseRetry(job));
+    } else {
+      status.textContent = "Provider unavailable";
+      controls.appendChild(status);
+      addRetryAction(controls, "Pause", () => pauseRetry(job));
+      addRetryAction(controls, "Keep trying", () => {
+        job.isRetrying = true;
+        showRetryChoices(job);
+        scheduleRetry(job);
+      });
+    }
+    actions.appendChild(controls);
+  }
+  function showResumeAction(job) {
+    const actions = retryActions(job.assistantIndex);
+    if (!actions) return;
+    clearRetryActions(job.assistantIndex);
+    actions.style.opacity = "1";
+    const controls = document.createElement("span");
+    controls.className = "retry-actions";
+    addRetryAction(controls, "Resume", () => resumeRetry(job));
+    actions.appendChild(controls);
+  }
+  function pauseRetry(job) {
+    if (job.timeout) clearTimeout(job.timeout);
+    job.timeout = null;
+    job.isRetrying = false;
+    job.paused = true;
+    if (state.retryJob === job) state.retryJob = null;
+    localStorage.setItem(retryMarkerKey(job.sessionId), String(job.userIndex));
+    showResumeAction(job);
+    if (job.attemptInProgress) {
+      void request(
+        `/api/chats/${encodeURIComponent(job.sessionId)}/stop`,
+        {method: "POST"},
+      ).catch((error) => showError(error.message));
+    }
+  }
+  function resumeRetry(job) {
+    if (state.busy) {
+      toast("Wait for the current attempt to finish before resuming.");
+      return;
+    }
+    if (state.sessionId !== job.sessionId) {
+      toast("Open this conversation to resume the response.");
+      return;
+    }
+    localStorage.removeItem(retryMarkerKey(job.sessionId));
+    job.paused = false;
+    job.isRetrying = true;
+    state.retryJob = job;
+    void sendMessage(job.message, {
+      editIndex: job.userIndex,
+      retryJob: job,
+    });
+  }
+  function scheduleRetry(job) {
+    if (job.timeout || !job.isRetrying || state.retryJob !== job) return;
+    const delay = Math.min(1000 * (2 ** Math.min(job.attempts - 1, 5)), 30000);
+    job.timeout = setTimeout(() => {
+      job.timeout = null;
+      if (state.retryJob !== job || !job.isRetrying) return;
+      if (state.sessionId !== job.sessionId) {
+        pauseRetry(job);
+        return;
+      }
+      void sendMessage(job.message, {
+        editIndex: job.userIndex,
+        retryJob: job,
+      });
+    }, delay);
+  }
+  function handleProviderFailure(message, messageIndex, assistantIndex, retryJob) {
+    if (retryJob?.paused) {
+      showResumeAction(retryJob);
+      return null;
+    }
+    if (!isRetryableProviderError(message)) {
+      if (retryJob) {
+        if (retryJob.timeout) clearTimeout(retryJob.timeout);
+        localStorage.removeItem(retryMarkerKey(retryJob.sessionId));
+        if (state.retryJob === retryJob) state.retryJob = null;
+        clearRetryActions(assistantIndex);
+      }
+      return null;
+    }
+    const job = retryJob || {
+      sessionId: state.sessionId,
+      message: state.messages[messageIndex].content,
+      userIndex: messageIndex,
+      assistantIndex,
+      attempts: 1,
+      timeout: null,
+      isRetrying: false,
+      paused: false,
+    };
+    state.retryJob = job;
+    showRetryChoices(job);
+    return job.isRetrying ? job : null;
+  }
+  function clearRetryJob(job) {
+    if (job.timeout) clearTimeout(job.timeout);
+    localStorage.removeItem(retryMarkerKey(job.sessionId));
+    if (state.retryJob === job) state.retryJob = null;
+    clearRetryActions(job.assistantIndex);
+  }
+  function restorePausedRetry(sessionId) {
+    const key = retryMarkerKey(sessionId);
+    const savedIndex = localStorage.getItem(key);
+    if (savedIndex === null) return false;
+    const userIndex = Number(savedIndex);
+    const assistantIndex = userIndex + 1;
+    if (
+      !Number.isInteger(userIndex)
+      || userIndex < 0
+      || assistantIndex > state.messages.length
+      || state.messages.slice(assistantIndex + 1).length
+    ) {
+      localStorage.removeItem(key);
+      return false;
+    }
+    const userMessage = state.messages[userIndex];
+    const assistantMessage = state.messages[assistantIndex];
+    if (
+      !userMessage
+      || userMessage.role !== "user"
+      || (assistantMessage && assistantMessage.role !== "assistant")
+    ) {
+      localStorage.removeItem(key);
+      return false;
+    }
+    const job = {
+      sessionId,
+      message: userMessage.content,
+      userIndex,
+      assistantIndex,
+      attempts: 0,
+      timeout: null,
+      isRetrying: false,
+      paused: true,
+    };
+    if (!assistantMessage) {
+      state.messages.push({role: "assistant", content: ""});
+    }
+    if (!state.messages[assistantIndex].content) {
+      state.messages[assistantIndex].content =
+        "Paused after a provider failure. Resume to retry this turn.";
+    }
+    renderMessages();
+    showResumeAction(job);
+    return true;
+  }
+  function discardPausedRetryBeforeNewMessage() {
+    const key = retryMarkerKey(state.sessionId);
+    const savedIndex = localStorage.getItem(key);
+    if (savedIndex === null) return;
+    const assistantIndex = Number(savedIndex) + 1;
+    const placeholder = state.messages[assistantIndex];
+    if (placeholder?.role === "assistant") {
+      state.messages.splice(assistantIndex, 1);
+      $("messages")
+        .querySelector(`[data-message-index="${assistantIndex}"]`)
+        ?.remove();
+    }
+    clearRetryActions(assistantIndex);
+    localStorage.removeItem(key);
+  }
   function beginEdit(index, wrapper) {
     if (state.busy) return;
     const message = state.messages[index];
@@ -237,6 +451,80 @@
     if (!usage) return "Tokens used · —";
     const total = usage.input_tokens + usage.output_tokens;
     return `Tokens used · ${total.toLocaleString()}`;
+  }
+  function renderContext(context) {
+    state.contextData = context;
+    const categories = context?.categories || {};
+    const values = CONTEXT_CATEGORIES.map((category) => ({
+      ...category,
+      tokens: Number.isFinite(categories[category.key]) ? categories[category.key] : 0,
+    }));
+    const total = values.reduce((sum, category) => sum + category.tokens, 0);
+    const limit = Number.isSafeInteger(context?.context_window) && context.context_window > 0
+      ? context.context_window
+      : Number.isSafeInteger(state.contextWindows[state.model]) && state.contextWindows[state.model] > 0
+        ? state.contextWindows[state.model]
+        : null;
+    $("contextUsage").textContent = limit
+      ? `~${total.toLocaleString()} / ${limit.toLocaleString()} tokens`
+      : `~${total.toLocaleString()} tokens · model limit unavailable`;
+
+    const bar = $("contextBar");
+    bar.replaceChildren();
+    bar.classList.toggle("over-limit", Boolean(limit && total > limit));
+    bar.setAttribute(
+      "aria-label",
+      limit
+        ? `Estimated context use: ${total.toLocaleString()} of ${limit.toLocaleString()} tokens`
+        : `Model context limit unavailable; bar shows the distribution of ${total.toLocaleString()} estimated tokens`,
+    );
+    if (limit) {
+      bar.setAttribute("role", "meter");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", String(limit));
+      bar.setAttribute("aria-valuenow", String(Math.min(total, limit)));
+    } else {
+      bar.setAttribute("role", "img");
+      bar.removeAttribute("aria-valuemin");
+      bar.removeAttribute("aria-valuemax");
+      bar.removeAttribute("aria-valuenow");
+    }
+
+    let remainingWidth = 100;
+    const denominator = limit && total <= limit ? limit : total;
+    for (const category of values) {
+      if (!denominator || category.tokens <= 0 || remainingWidth <= 0) continue;
+      const width = Math.min((category.tokens / denominator) * 100, remainingWidth);
+      const segment = document.createElement("span");
+      segment.className = `context-segment ${category.color}`;
+      segment.style.width = `${width}%`;
+      segment.title = `${category.label}: approximately ${category.tokens.toLocaleString()} tokens`;
+      bar.appendChild(segment);
+      remainingWidth -= width;
+    }
+
+    const legend = $("contextLegend");
+    legend.replaceChildren();
+    for (const category of values) {
+      const key = document.createElement("span");
+      key.className = "context-key";
+      key.title = category.key === "history"
+        ? `Continuous inference: prior conversation turns carried into this request; approximately ${category.tokens.toLocaleString()} tokens`
+        : `${category.label}: approximately ${category.tokens.toLocaleString()} tokens`;
+      const swatch = document.createElement("span");
+      swatch.className = `context-swatch ${category.color}`;
+      const label = document.createElement("span");
+      label.textContent = category.label;
+      const count = document.createElement("span");
+      count.className = "context-value";
+      count.textContent = `~${category.tokens.toLocaleString()}`;
+      key.append(swatch, label, count);
+      legend.appendChild(key);
+    }
+  }
+  async function loadContext(sessionId = state.sessionId) {
+    const context = await request(`/api/chats/${encodeURIComponent(sessionId)}/context`);
+    if (state.sessionId === sessionId) renderContext(context);
   }
   function addWorkflow(target, event) {
     const empty = target.querySelector(".activity-empty");
@@ -336,6 +624,30 @@
       chip.textContent = event.skill;
       skills.appendChild(chip);
     }
+    if (
+      event.state === "error"
+      || event.title === "Response complete"
+      || event.title === "Response stopped"
+    ) finishWorkflowTimer();
+  }
+  function updateWorkflowTimer(timer, startedAt) {
+    const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - startedAt));
+    timer.textContent = `Reasoning ${elapsed}s`;
+    timer.dataset.elapsed = elapsed;
+  }
+  function finishWorkflowTimer() {
+    if (state.workflowTimerInterval) {
+      clearInterval(state.workflowTimerInterval);
+      state.workflowTimerInterval = null;
+    }
+    const timer = state.currentWorkflow?.querySelector(".workflow-timer");
+    if (!timer) return;
+    if (state.workflowStartedAt !== null) {
+      updateWorkflowTimer(timer, state.workflowStartedAt);
+    }
+    const elapsed = Number(timer.dataset.elapsed || 0);
+    timer.textContent = `Reasoned for ${elapsed}s`;
+    state.workflowStartedAt = null;
   }
   function resolveApprovalCard(card, message) {
     card.classList.add("approval-resolved");
@@ -417,21 +729,35 @@
     }
     approvals.forEach(addApprovalCard);
   }
-  function beginWorkflow(assistantMessage) {
+  function beginWorkflow(assistantMessage, startedAt = Date.now() / 1000) {
+    if (state.workflowTimerInterval) clearInterval(state.workflowTimerInterval);
     const log = document.createElement("div");
     log.className = "workflow-log";
     const heading = document.createElement("div");
     heading.className = "workflow-heading";
-    heading.textContent = "Agent workflow";
+    const title = document.createElement("span");
+    title.textContent = "Agent workflow";
+    const timer = document.createElement("span");
+    timer.className = "workflow-timer";
+    heading.append(title, timer);
     log.appendChild(heading);
     assistantMessage.parentElement.insertBefore(log, assistantMessage);
     state.currentWorkflow = log;
+    const startedAtSeconds = startedAt > 1e12 ? startedAt / 1000 : startedAt;
+    state.workflowStartedAt = startedAtSeconds;
+    updateWorkflowTimer(timer, startedAtSeconds);
+    state.workflowTimerInterval = setInterval(
+      () => updateWorkflowTimer(timer, startedAtSeconds),
+      1000,
+    );
     $("activity").replaceChildren();
     $("skills").innerHTML = '<div class="activity-empty">Skills load when the task needs them.</div>';
   }
   async function loadModels(selected) {
+    state.contextWindows = {};
     try {
-      const {models} = await request("/api/models");
+      const {models, context_windows: contextWindows = {}} = await request("/api/models");
+      state.contextWindows = contextWindows;
       const select = $("modelSelect");
       select.replaceChildren();
       for (const id of models) {
@@ -448,6 +774,7 @@
       }
       select.value = selected;
       state.model = select.value;
+      if (state.contextData) renderContext(state.contextData);
     } catch (error) {
       toast(error.message);
       $("modelSelect").replaceChildren();
@@ -492,6 +819,7 @@
   async function openChat(chat) {
     if (state.busy) return;
     try {
+      if (state.retryJob) pauseRetry(state.retryJob);
       state.sessionId = chat.session_id;
       $("chatTitle").textContent = chat.title;
       const [context, run] = await Promise.all([
@@ -502,11 +830,12 @@
         `/api/chats/${encodeURIComponent(state.sessionId)}/messages`,
       );
       state.messages = messages;
-      renderMessages();
-      $("contextUsage").textContent = `~${context.tokens.toLocaleString()} tokens · ${context.items} items`;
+      const restoredPausedRetry = restorePausedRetry(state.sessionId);
+      if (!restoredPausedRetry) renderMessages();
+      renderContext(context);
       $("activity").innerHTML = '<div class="activity-empty">The agent’s steps will appear here as it works.</div>';
       state.currentWorkflow = null;
-      if (run.active || run.workflow_events.length || run.pending_approvals?.length) {
+      if (!restoredPausedRetry && (run.active || run.workflow_events.length || run.pending_approvals?.length)) {
         watchBackgroundRun(state.sessionId, run);
       }
       await loadChats();
@@ -532,10 +861,10 @@
     const answer = $("messages")
       .querySelector(`[data-message-index="${assistantIndex}"] .message-content`);
     const replayWorkflow = () => {
-      beginWorkflow(answer);
+      beginWorkflow(answer, snapshot.started_at || undefined);
       workflowEvents.forEach(recordWorkflow);
     };
-    if (workflowEvents.length) replayWorkflow();
+    if (snapshot.active || workflowEvents.length) replayWorkflow();
     syncPendingApprovals(snapshot.pending_approvals || []);
     if (!snapshot.active) return;
 
@@ -579,9 +908,9 @@
         if (completedAssistantIndex >= 0) {
           const completedAnswer = $("messages")
             .querySelector(`[data-message-index="${completedAssistantIndex}"] .message-content`);
-          replayWorkflowFor(completedAnswer, workflowEvents);
+          replayWorkflowFor(completedAnswer, workflowEvents, snapshot.started_at);
         }
-        $("contextUsage").textContent = `~${context.tokens.toLocaleString()} tokens · ${context.items} items`;
+        renderContext(context);
         state.activeSessionId = null;
         setBusy(false);
         await Promise.all([loadChats(), loadMemories()]);
@@ -594,8 +923,8 @@
     };
     state.backgroundRunTimer = setTimeout(checkRun, 1500);
   }
-  function replayWorkflowFor(answer, events) {
-    beginWorkflow(answer);
+  function replayWorkflowFor(answer, events, startedAt) {
+    beginWorkflow(answer, startedAt || undefined);
     events.forEach(recordWorkflow);
   }
   async function loadMemories() {
@@ -702,6 +1031,11 @@
   }
   async function sendMessage(text, options = {}) {
     if (state.busy || !text.trim()) return;
+    if (!options.retryJob && state.retryJob) {
+      toast("Pause the retry before sending another message.");
+      return;
+    }
+    if (!options.retryJob) discardPausedRetryBeforeNewMessage();
     clearError();
     const message = text.trim();
     const editIndex = options.editIndex;
@@ -723,6 +1057,12 @@
     }
     const messageIndex = state.messages.length;
     const assistantIndex = messageIndex + 1;
+    if (options.retryJob) {
+      options.retryJob.assistantIndex = assistantIndex;
+      options.retryJob.attempts += 1;
+      options.retryJob.attemptInProgress = true;
+      state.retryJob = options.retryJob;
+    }
     const decoratedMessage = message + (visibleAttachments.length
       ? `\n[${visibleAttachments.length} attached file${visibleAttachments.length === 1 ? "" : "s"}]`
       : "");
@@ -748,6 +1088,8 @@
     clearPendingAttachments();
     state.activeSessionId = messageSessionId;
     setBusy(true);
+    let retryAfterAttempt = null;
+    let responseCompleted = false;
     try {
       const body = {
         session_id: messageSessionId,
@@ -790,8 +1132,8 @@
             setMarkdown(answer, event.html);
             state.messages[assistantIndex].html = event.html;
           } else if (event.type === "done") {
-            const {tokens, items} = event.context;
-            $("contextUsage").textContent = `~${tokens.toLocaleString()} tokens · ${items} items`;
+            responseCompleted = true;
+            renderContext(event.context);
             const usage = event.usage;
             if (usage) {
               state.messages[assistantIndex].usage = usage;
@@ -803,6 +1145,12 @@
           } else if (event.type === "error") {
             showError(event.message);
             recordWorkflow({state: "error", title: "The agent could not complete this turn"});
+            retryAfterAttempt = handleProviderFailure(
+              event.message,
+              messageIndex,
+              assistantIndex,
+              options.retryJob,
+            );
           }
         }
       }
@@ -810,22 +1158,36 @@
     } catch (error) {
       showError(error.message);
       recordWorkflow({state: "error", title: error.message});
+      retryAfterAttempt = handleProviderFailure(
+        error.message,
+        messageIndex,
+        assistantIndex,
+        options.retryJob,
+      );
     } finally {
+      if (options.retryJob) options.retryJob.attemptInProgress = false;
       if (state.activeSessionId === messageSessionId) state.activeSessionId = null;
       setBusy(false);
+      if (responseCompleted && options.retryJob) {
+        clearRetryJob(options.retryJob);
+      } else if (retryAfterAttempt) {
+        scheduleRetry(retryAfterAttempt);
+      }
       $("messageInput").focus();
     }
   }
   function startNewChat() {
     if (state.busy) return;
+    if (state.retryJob) pauseRetry(state.retryJob);
     state.sessionId = crypto.randomUUID();
     state.messages = [];
     state.currentWorkflow = null;
     $("chatTitle").textContent = "New chat";
-    $("contextUsage").textContent = "Context —";
+    renderContext(null);
     $("activity").innerHTML = '<div class="activity-empty">The agent’s steps will appear here as it works.</div>';
     renderMessages();
     loadChats();
+    loadContext().catch((error) => showError(error.message));
   }
   async function saveProvider(event) {
     event.preventDefault();
@@ -851,6 +1213,7 @@
       $("apiKey").value = "";
       $("closeSetup").classList.remove("hidden");
       await loadModels(state.model);
+      await loadContext();
       toast("Provider saved to your OS credential store");
     } catch (error) {
       showError(error.message);
@@ -907,6 +1270,7 @@
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({model: state.model}),
       });
+      await loadContext();
     } catch (error) { toast(error.message); }
   });
   const app = document.querySelector(".app");
@@ -996,7 +1360,10 @@
       $("closeSetup").classList.toggle("hidden", !state.hasProvider);
       if (!provider.configured) $("setup").classList.remove("hidden");
       if (provider.credential_error) toast(`Could not read the saved OS credential: ${provider.credential_error}`);
-      if (provider.configured) await loadModels(provider.model);
+      if (provider.configured) {
+        await loadModels(provider.model);
+        await loadContext();
+      }
       await Promise.all([loadChats(), loadMemories()]);
     } catch (error) { showError(error.message); }
   })();

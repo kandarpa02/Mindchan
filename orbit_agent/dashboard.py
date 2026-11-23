@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 import bleach
 import markdown
@@ -108,6 +109,7 @@ class _PendingToolApproval:
 
 @dataclass
 class _ActiveChatRun:
+    started_at: float = field(default_factory=time.time)
     subscribers: set[asyncio.Queue[str | None]] = field(default_factory=set)
     task: asyncio.Task | None = None
     stopping: bool = False
@@ -328,6 +330,7 @@ def create_app(
     app.state.client = None
     app.state.active_runs = active_runs
     app.state.provider_error = credential_error
+    app.state.model_context_windows = {}
     app.state.default_model = (
         saved_provider["model"] if saved_provider is not None else "gpt-4o-mini"
     )
@@ -423,6 +426,7 @@ def create_app(
             api_key=api_key,
             memory=store,
         )
+        app.state.model_context_windows = {}
         app.state.default_model = request.model
         app.state.provider_error = None
         return {"configured": True, "model": request.model}
@@ -434,7 +438,11 @@ def create_app(
             raise HTTPException(status_code=409, detail="Configure an LLM connection first.")
         store.set_provider(provider["base_url"], request.model)
         app.state.default_model = request.model
-        return {"configured": True, "model": request.model}
+        return {
+            "configured": True,
+            "model": request.model,
+            "context_window": app.state.model_context_windows.get(request.model),
+        }
 
     @app.get("/api/models")
     async def models():
@@ -442,7 +450,14 @@ def create_app(
         if client is None:
             raise HTTPException(status_code=409, detail="Configure an LLM connection first.")
         try:
-            return {"models": await client.get_models()}
+            models = await client.list_models()
+            app.state.model_context_windows = {
+                model["id"]: model["context_window"] for model in models
+            }
+            return {
+                "models": [model["id"] for model in models],
+                "context_windows": app.state.model_context_windows,
+            }
         except Exception as exc:
             logger.exception("Could not retrieve models from configured LLM")
             raise HTTPException(status_code=502, detail=f"Could not retrieve models: {exc}") from exc
@@ -472,6 +487,7 @@ def create_app(
         if run is None:
             return {
                 "active": False,
+                "started_at": None,
                 "workflow_events": [],
                 "workflow_cursor": 0,
                 "partial_text": "",
@@ -483,6 +499,7 @@ def create_app(
         text_start = max(0, min(text_after, len(run.partial_text)))
         return {
             "active": not run.done,
+            "started_at": run.started_at,
             "workflow_events": run.workflow_events[start - oldest_cursor:],
             "workflow_cursor": run.workflow_cursor,
             "partial_text": run.partial_text[text_start:],
@@ -554,7 +571,11 @@ def create_app(
 
     @app.get("/api/chats/{session_id}/context")
     async def chat_context(session_id: str):
-        return await store.context_usage(session_id)
+        context = await store.context_usage(session_id)
+        context["context_window"] = app.state.model_context_windows.get(
+            app.state.default_model
+        )
+        return context
 
     @app.delete("/api/chats/{session_id}")
     async def delete_chat(session_id: str):
@@ -793,6 +814,9 @@ def create_app(
                     }
                 )
                 context = await store.context_usage(request.session_id)
+                context["context_window"] = app.state.model_context_windows.get(
+                    request.model
+                )
                 yield _event(
                     {
                         "type": "workflow",
