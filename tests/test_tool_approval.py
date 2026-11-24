@@ -5,7 +5,10 @@ from typing import Any
 from agents.tool_context import ToolContext
 from pydantic import BaseModel
 
-from orbit_agent.tools.approval import use_tool_approval_handler
+from orbit_agent.tools.approval import (
+    use_tool_approval_handler,
+    use_tool_permission_mode,
+)
 from orbit_agent.tools.tools_registry import create_tool
 
 
@@ -14,9 +17,12 @@ class ActionArgs(BaseModel):
 
 
 class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
-    async def test_missing_approval_handler_fails_closed(self):
+    async def test_auto_mode_runs_sensitive_tool_without_approval_handler(self):
+        calls = []
+
         async def handler(args):
-            self.fail(f"Sensitive handler ran without approval: {args!r}")
+            calls.append(args.action)
+            return "completed"
 
         tool = create_tool(
             "change_state",
@@ -32,8 +38,31 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_call_id="test-call",
             tool_arguments='{"action":"write"}',
         )
-        with self.assertLogs("orbit_agent.tools.tools_registry", level="ERROR"):
-            result = await tool.on_invoke_tool(context, '{"action":"write"}')
+        result = await tool.on_invoke_tool(context, '{"action":"write"}')
+
+        self.assertEqual(json.loads(result), "completed")
+        self.assertEqual(calls, ["write"])
+
+    async def test_manual_mode_fails_closed_without_approval_handler(self):
+        async def handler(_args):
+            self.fail("Sensitive handler ran without manual approval.")
+
+        tool = create_tool(
+            "change_state",
+            "Change state",
+            ActionArgs,
+            handler,
+            requires_approval=True,
+        )
+        context = ToolContext[Any](
+            context={},
+            tool_name="change_state",
+            tool_call_id="test-call",
+            tool_arguments='{"action":"write"}',
+        )
+        with use_tool_permission_mode("manual"):
+            with self.assertLogs("orbit_agent.tools.tools_registry", level="ERROR"):
+                result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         self.assertIn("PermissionError", json.loads(result))
 
@@ -63,7 +92,10 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_call_id="test-call",
             tool_arguments='{"action":"write"}',
         )
-        with use_tool_approval_handler(deny):
+        with (
+            use_tool_permission_mode("manual"),
+            use_tool_approval_handler(deny),
+        ):
             result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         self.assertIn("denied", json.loads(result))
@@ -95,7 +127,10 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_call_id="test-call",
             tool_arguments='{"action":"write"}',
         )
-        with use_tool_approval_handler(approve):
+        with (
+            use_tool_permission_mode("manual"),
+            use_tool_approval_handler(approve),
+        ):
             result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         self.assertEqual(json.loads(result), "completed")

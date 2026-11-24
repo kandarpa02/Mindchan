@@ -3,20 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>OrbitAgent</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <script>
+    document.documentElement.dataset.theme =
+      localStorage.getItem("orbit-theme") === "light" ? "light" : "dark";
+  </script>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <div class="app">
+  <div class="app" id="app">
     <aside class="sidebar" id="sidebar">
-      <a class="brand" href="/" aria-label="Orbit home"><span class="orbit-mark">O</span><span>ORBIT</span><span class="brand-local">LOCAL</span></a>
+      <a class="brand" href="/" aria-label="Orbit home"><span class="orbit-mark">O</span><span>ORBIT</span></a>
       <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
       <div class="side-label">Conversations</div>
       <nav class="chat-list" id="chatList"></nav>
-      <div class="sidebar-bottom"><span>●</span> Private on this device</div>
     </aside>
     <div class="resize-handle" id="sidebarResizer" role="separator" aria-label="Resize conversation sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="420" tabindex="0"></div>
     <main class="center">
@@ -24,21 +27,18 @@
         <div class="top-title" id="chatTitle">New chat</div>
         <div class="top-actions">
           <select class="model-select" id="modelSelect" aria-label="Model"></select>
+          <button class="icon-button" id="themeToggle" title="Switch to light mode" aria-label="Switch to light mode">☼</button>
           <button class="icon-button" id="drawerToggle" title="Toggle activity drawer" aria-label="Toggle activity drawer">☷</button>
+          <button class="icon-button" id="profileButton" title="Profile" aria-label="Profile">●</button>
           <button class="icon-button" id="settingsButton" title="LLM connection settings" aria-label="LLM connection settings">⚙</button>
         </div>
       </header>
       <section class="messages" id="messages" aria-live="polite">
         <div class="welcome" id="welcome">
           <div class="welcome-orbit"><span class="orbit-mark">O</span></div>
-          <div class="eyebrow">YOUR LOCAL AI WORKSPACE</div>
-          <h1>A little more <span>Orbit.</span></h1>
+          <h1 id="welcomeTitle"></h1>
           <p>Think something through, explore a question, or pick up where you left off.</p>
-          <div class="suggestions">
-            <button class="suggestion">Help me think through an idea</button>
-            <button class="suggestion">Search the web for something</button>
-            <button class="suggestion">Remember a detail for later</button>
-          </div>
+          <div class="suggestions" id="suggestions"></div>
         </div>
       </section>
       <div id="errorBox" class="error hidden" role="alert"></div>
@@ -63,7 +63,7 @@
     <div class="resize-handle" id="drawerResizer" role="separator" aria-label="Resize activity sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" tabindex="0"></div>
     <aside class="drawer" id="drawer">
       <div class="drawer-head">
-        <div><div class="eyebrow">LIVE TRACE</div><h2>Agent workflow</h2></div>
+        <div><h2>Workflow</h2></div>
         <div class="live" id="liveState"><span class="live-dot"></span><span id="liveText">Ready</span></div>
       </div>
       <div class="section-label">Context window</div>
@@ -91,9 +91,84 @@
       <div class="field"><label for="baseUrl">Provider URL</label><input id="baseUrl" value="https://api.openai.com/v1" placeholder="https://api.example.com/v1" required></div>
       <div class="field"><label for="apiKey">API key <span class="field-optional" id="keyOptional"></span></label><input id="apiKey" type="password" autocomplete="new-password" placeholder="Stored securely by your OS"></div>
       <div class="field"><label for="modelName">Default model</label><input id="modelName" value="gpt-4o-mini" placeholder="Model ID" required></div>
+      <div class="field"><label for="permissionMode">Permission</label><select id="permissionMode"><option value="auto">Auto — run tools without approval prompts</option><option value="manual">Manual — approve each sensitive action</option></select></div>
       <button class="connect-button" id="connectButton">Save and connect</button>
       <div class="setup-note">Provider URL and model are stored in Orbit's local database. API keys use your OS credential manager.</div>
     </form>
+  </div>
+  <div class="setup hidden" id="profileSetup">
+    <section class="setup-card profile-card" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
+      <div class="setup-title"><span class="orbit-mark">O</span><h1 id="profileTitle">Welcome to Orbit</h1></div>
+      <p id="profileDescription">Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database.</p>
+      <form id="loginForm" class="hidden">
+        <div class="field"><label for="loginPassword">Password</label><input id="loginPassword" type="password" autocomplete="current-password" required></div>
+        <button class="connect-button" id="loginButton">Unlock Orbit</button>
+      </form>
+      <form id="profileForm" class="hidden">
+        <div class="profile-fields">
+          <div class="field"><label for="profileName">Name</label><input id="profileName" maxlength="80" autocomplete="name" required></div>
+          <div class="field"><label for="profileGithub">GitHub account <span class="field-optional">optional · info only</span></label><input id="profileGithub" maxlength="200" placeholder="@username or profile URL"></div>
+          <div class="field"><label for="profilePronouns">Pronouns <span class="field-optional">optional</span></label><input id="profilePronouns" maxlength="120" placeholder="e.g. they/them"></div>
+          <div class="field"><label for="profileHobbies">Hobbies and interests <span class="field-optional">optional</span></label><textarea id="profileHobbies" maxlength="500" rows="2" placeholder="What do you enjoy?"></textarea></div>
+          <div class="field">
+            <label for="profileObjective">Main objective for using Orbit</label>
+            <select id="profileObjective" required>
+              <option value="">Choose an objective…</option>
+              <optgroup label="Personal productivity">
+                <option>Plan my day and manage tasks</option>
+                <option>Stay focused and make progress</option>
+                <option>Build better habits and routines</option>
+                <option>Set goals and track progress</option>
+                <option>Organize notes and personal projects</option>
+                <option>Make decisions and think through problems</option>
+                <option>Learn new subjects and skills</option>
+                <option>Improve my writing and communication</option>
+              </optgroup>
+              <optgroup label="Software and technology">
+                <option>Write, debug, and understand code</option>
+                <option>Plan software architecture and technical work</option>
+                <option>Learn programming and technology</option>
+                <option>Automate repetitive tasks</option>
+                <option>Analyze data and create reports</option>
+                <option>Research technical topics</option>
+                <option>Build AI and machine-learning projects</option>
+              </optgroup>
+              <optgroup label="Work and business">
+                <option>Manage projects and team workflows</option>
+                <option>Grow a business or startup</option>
+                <option>Research markets and competitors</option>
+                <option>Find and qualify sales leads</option>
+                <option>Improve marketing and content strategy</option>
+                <option>Write business documents and proposals</option>
+                <option>Improve customer support and operations</option>
+                <option>Prepare for meetings and presentations</option>
+                <option>Advance my career or find a job</option>
+                <option>Manage personal finances</option>
+              </optgroup>
+              <optgroup label="Creative and everyday life">
+                <option>Brainstorm creative ideas</option>
+                <option>Create stories, articles, or other content</option>
+                <option>Plan a trip or personal event</option>
+                <option>Explore health and wellbeing information</option>
+                <option>Support teaching, tutoring, or education</option>
+                <option>Research topics and summarize sources</option>
+              </optgroup>
+              <option value="custom">Other — write my own</option>
+            </select>
+          </div>
+          <div class="field hidden" id="customObjectiveField"><label for="customObjective">Your objective</label><textarea id="customObjective" maxlength="500" rows="2" placeholder="What would you like Orbit to help you with?"></textarea></div>
+        </div>
+        <div class="field" id="createPasswordField"><label for="createPassword">Create a local password</label><input id="createPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"><span class="field-optional">At least 8 characters. This unlocks this local dashboard; it is not sent to GitHub or your model provider.</span></div>
+        <div class="field" id="confirmPasswordField"><label for="confirmPassword">Confirm password</label><input id="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"></div>
+        <div class="field hidden" id="currentPasswordField"><label for="currentPassword">Current password</label><input id="currentPassword" type="password" autocomplete="current-password"></div>
+        <div class="field hidden" id="newPasswordField"><label for="newPassword">Change password <span class="field-optional">optional · 8 characters minimum</span></label><input id="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"></div>
+        <button class="connect-button" id="saveProfileButton">Create profile</button>
+      </form>
+      <div class="profile-error hidden" id="profileError" role="alert"></div>
+      <button class="profile-logout hidden" id="closeProfileButton" type="button">Cancel</button>
+      <button class="profile-logout hidden" id="logoutButton" type="button">Lock Orbit</button>
+      <div class="setup-note">Your profile and password hash stay in Orbit's local database. GitHub is optional profile information only.</div>
+    </section>
   </div>
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
 </body>

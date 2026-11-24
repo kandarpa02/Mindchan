@@ -14,7 +14,10 @@ MEMORY_INSTRUCTIONS = (
 )
 
 
-def load_agent_instructions(include_memory_instructions: bool = False) -> str:
+def load_agent_instructions(
+    include_memory_instructions: bool = False,
+    profile_instructions: str = "",
+) -> str:
     files = [
         "SOUL.md",
         "AGENT.md",
@@ -41,5 +44,8 @@ def load_agent_instructions(include_memory_instructions: bool = False) -> str:
 
     if include_memory_instructions:
         sections.append(MEMORY_INSTRUCTIONS)
+
+    if profile_instructions:
+        sections.append(profile_instructions)
 
     return "\n\n".join(sections)

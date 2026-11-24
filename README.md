@@ -43,11 +43,83 @@ copy and provider token-usage actions. Active runs continue in the dashboard
 process if the browser disconnects; reopen the conversation to follow progress.
 Use Stop in the composer to cancel a run.
 
-Sensitive tool actions pause for a one-time approval in the dashboard. Orbit
-shows the exact tool arguments before proceeding; denying the request prevents
-that action. Approvals do not grant Windows/UAC privileges, bypass Orbit's
-workspace or network restrictions, or make host commands and Python tasks
-OS-sandboxed. Requests to local or private browser addresses remain blocked.
+On first use, create a local profile with a password, pronouns, interests, and
+a main objective. The password is stored as a salted hash and unlocks the
+dashboard locally; it is not sent to GitHub or the model provider. GitHub
+account information is optional profile text only and is never used for
+authentication. Profile details are saved as local memory and used to
+personalize Orbit with additional system instructions capped below 1,000
+tokens. Dashboard sessions are held by the running process, so restart Orbit
+to require unlocking again.
+
+Run `orbit --help` to see CLI options. `orbit --reset` asks for confirmation,
+then deletes and recreates the dashboard database, including chats, memories,
+profile, and provider settings. Close the dashboard before resetting. The
+separately stored API key in the operating system's credential manager is not
+removed.
+
+The dashboard's Permission setting defaults to Auto, which runs tool calls
+without approval prompts. Choose Manual to require a one-time dashboard
+approval for sensitive built-in actions and every MCP tool call. Manual
+approvals show the exact tool arguments; denying one prevents that action.
+Neither mode grants Windows/UAC privileges, bypasses Orbit's workspace or
+network restrictions, or makes host commands and Python tasks OS-sandboxed.
+Requests to local or private browser addresses remain blocked.
+
+## MCP servers
+
+Orbit can connect to MCP servers over stdio and expose their tools in dashboard
+chats. On startup it reads `*.json` files from `~/.orbit/mcp_servers`; set
+`ORBIT_MCP_CONFIG_DIR` to use another directory. Orbit continues starting when
+an individual configuration or server fails, and reports the failure in its
+logs. Connections are closed when the dashboard shuts down.
+
+Create a config file such as `~/.orbit/mcp_servers/filesystem.json`:
+
+```json
+{
+  "name": "filesystem",
+  "command": "npx",
+  "args": [
+    "-y",
+    "@modelcontextprotocol/server-filesystem",
+    "C:\\path\\to\\workspace"
+  ],
+  "env": {},
+  "enabled": true,
+  "timeout": 30
+}
+```
+
+You can import configs with the CLI instead of creating files in that directory
+yourself:
+
+```powershell
+orbit mcp .\filesystem.json
+orbit mcp-list .\servers.json
+```
+
+`orbit mcp` imports one server config (using the file name as its `name` if
+omitted). `orbit mcp-list` accepts either a JSON array of config objects or an
+object with a `"servers"` array. Each config in a multi-server file needs a
+`name`. Both commands validate and install configs into the default directory
+or `ORBIT_MCP_CONFIG_DIR`; restart the dashboard afterward to connect.
+
+Server configs support `name`, `command`, `args`, `env`, `enabled`, and
+`timeout` (seconds per connection and tool call). Reference credentials from
+the process environment instead of placing them in JSON, for example:
+
+```json
+"env": {
+  "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+}
+```
+
+Set `GITHUB_TOKEN` before starting Orbit. In Manual permission mode, every MCP
+tool call requires interactive approval; tool annotations are not treated as
+an authorization boundary. In Auto mode, MCP tools run without approval
+prompts. Treat MCP servers as trusted programs: stdio servers run as child
+processes with the permissions of the Orbit user.
 
 The dashboard binds to `127.0.0.1` by default. Keep it on localhost unless you
 have separately secured access to the machine.

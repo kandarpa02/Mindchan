@@ -16,6 +16,7 @@ from .storage import InMemoryStore, StorageProvider
 from ..tools.tools_registry import create_tool, get_system_tools, get_web_tools
 from ..prompts.base import load_agent_instructions
 from .skill_picker import load_skill_tool
+from ..mcp import MCPManager
 
 set_tracing_disabled(True)
 
@@ -44,9 +45,11 @@ class OrbitClient:
         base_url: str,
         api_key: str,
         memory: StorageProvider | None = None,
+        mcp_manager: MCPManager | None = None,
     ) -> None:
 
         self.memory = memory or InMemoryStore()
+        self.mcp_manager = mcp_manager
 
         self.client = AsyncOpenAI(
             api_key=api_key,
@@ -89,6 +92,8 @@ class OrbitClient:
         user_id: str = "local",
     ):
         tools = [load_skill_tool, *get_system_tools(), *get_web_tools()]
+        if self.mcp_manager is not None:
+            tools.extend(self.mcp_manager.get_tools())
         if (
             hasattr(self.memory, "add_memory")
             and hasattr(self.memory, "search_memories")
@@ -131,7 +136,12 @@ class OrbitClient:
             )
 
         instructions = load_agent_instructions(
-            include_memory_instructions=hasattr(self.memory, "add_memory")
+            include_memory_instructions=hasattr(self.memory, "add_memory"),
+            profile_instructions=(
+                self.memory.get_profile_instructions()
+                if hasattr(self.memory, "get_profile_instructions")
+                else ""
+            ),
         )
         return Agent(
             "Orbit",

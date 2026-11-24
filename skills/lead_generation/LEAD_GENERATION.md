@@ -11,7 +11,6 @@ description: >-
   (email + phone), runs deep per-lead research, and delivers a clean CSV or Google Sheet. Trigger it
   even when the user does not name a tool, as long as they want leads that match a profile. The output
   feeds the `outreach` skill.
-disable-model-invocation: true
 ---
 
 # Lead Generation

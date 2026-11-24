@@ -18,9 +18,9 @@ async def _load_skill(args: LoadSkillInput) -> dict[str, str]:
 load_skill_tool = create_tool(
     name="load_skill",
     description=(
-        "Load the full instructions for one relevant skill from the skill "
+        "Load the full instructions for one or more relevant skill(s) from the skill "
         "catalog in the system instructions. Use only when the task benefits "
-        "from that skill; you do not need to load a skill for every request."
+        "from those skills; you do not need to load a skill for every request."
     ),
     schema=LoadSkillInput,
     handler=_load_skill,

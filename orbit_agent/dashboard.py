@@ -4,10 +4,13 @@ import asyncio
 import base64
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -20,16 +23,17 @@ from typing import Literal
 from urllib.parse import urlparse
 
 import keyring
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from openai.types.responses import ResponseCompletedEvent, ResponseTextDeltaEvent
 
 from .agents.storage import SQLiteStore
 from .agents.workflow import OrbitClient
-from .tools.approval import use_tool_approval_handler
+from .mcp import MCPManager
+from .tools.approval import use_tool_approval_handler, use_tool_permission_mode
 from .tools.system import resolve_path
 
 logger = logging.getLogger(__name__)
@@ -51,6 +55,9 @@ MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_RUN_WORKFLOW_EVENTS = 1000
 MAX_COMPLETED_RUNS = 20
+PROFILE_SESSION_COOKIE = "orbit_dashboard_session"
+PROFILE_SESSION_MAX_AGE = 30 * 24 * 60 * 60
+PASSWORD_HASH_ITERATIONS = 310_000
 
 
 class ConfigureRequest(BaseModel):
@@ -88,6 +95,78 @@ class FileActionRequest(BaseModel):
 
 class ToolApprovalDecision(BaseModel):
     approved: bool
+
+
+class PermissionModeRequest(BaseModel):
+    permission: Literal["auto", "manual"]
+
+
+class ProfileRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=80)
+    github_account: str = Field(default="", max_length=200)
+    pronouns: str = Field(default="", max_length=120)
+    hobbies: str = Field(default="", max_length=500)
+    objective: str = Field(min_length=1, max_length=200)
+    custom_objective: str = Field(default="", max_length=500)
+
+
+class CreateProfileRequest(ProfileRequest):
+    password: str = Field(min_length=8, max_length=256)
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
+
+
+def _hash_profile_password(password: str) -> tuple[str, str]:
+    salt = secrets.token_bytes(16)
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS
+    )
+    return (
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(hashed).decode("ascii"),
+    )
+
+
+def _verify_profile_password(password: str, salt: str, expected_hash: str) -> bool:
+    try:
+        salt_bytes = base64.urlsafe_b64decode(salt.encode("ascii"))
+        expected = base64.urlsafe_b64decode(expected_hash.encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return False
+    actual = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt_bytes, PASSWORD_HASH_ITERATIONS
+    )
+    return hmac.compare_digest(actual, expected)
+
+
+def _normalized_profile(request: ProfileRequest) -> dict[str, str]:
+    profile = {
+        "display_name": " ".join(request.display_name.split()),
+        "github_account": " ".join(request.github_account.split()),
+        "pronouns": " ".join(request.pronouns.split()),
+        "hobbies": " ".join(request.hobbies.split()),
+        "objective": " ".join(request.objective.split()),
+        "custom_objective": " ".join(request.custom_objective.split()),
+    }
+    if not profile["display_name"]:
+        raise HTTPException(status_code=422, detail="Enter your name.")
+    if not profile["objective"]:
+        raise HTTPException(status_code=422, detail="Choose a main objective.")
+    if profile["objective"].lower() == "custom" and not profile["custom_objective"]:
+        raise HTTPException(
+            status_code=422,
+            detail="Enter a custom objective or choose one from the list.",
+        )
+    if profile["objective"].lower() == "custom":
+        profile["objective"] = "custom"
+    return profile
 
 
 @dataclass
@@ -304,10 +383,12 @@ def create_app(
     active_runs: dict[str, _ActiveChatRun] = {}
     completed_runs: OrderedDict[str, _ActiveChatRun] = OrderedDict()
     active_runs_lock = asyncio.Lock()
+    mcp_manager = MCPManager()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         try:
+            await mcp_manager.start_all()
             yield
         finally:
             tasks = [
@@ -319,6 +400,7 @@ def create_app(
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            await mcp_manager.stop_all()
             store.close()
 
     app = FastAPI(title="Orbit Dashboard", lifespan=lifespan)
@@ -328,9 +410,11 @@ def create_app(
     )
     app.state.store = store
     app.state.client = None
+    app.state.mcp_manager = mcp_manager
     app.state.active_runs = active_runs
     app.state.provider_error = credential_error
     app.state.model_context_windows = {}
+    app.state.auth_sessions = {}
     app.state.default_model = (
         saved_provider["model"] if saved_provider is not None else "gpt-4o-mini"
     )
@@ -339,6 +423,42 @@ def create_app(
             base_url=saved_provider["base_url"],
             api_key=saved_api_key,
             memory=store,
+            mcp_manager=mcp_manager,
+        )
+
+    @app.middleware("http")
+    async def require_profile_unlock(request: Request, call_next):
+        if request.url.path.startswith("/api/") and request.url.path not in {
+            "/api/status",
+            "/api/auth/create",
+            "/api/auth/login",
+            "/api/auth/logout",
+        }:
+            token = request.cookies.get(PROFILE_SESSION_COOKIE)
+            expires_at = app.state.auth_sessions.get(token)
+            if expires_at is None or expires_at <= time.time():
+                if token:
+                    app.state.auth_sessions.pop(token, None)
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unlock your Orbit profile to continue."},
+                )
+        return await call_next(request)
+
+    def set_profile_session(response: JSONResponse, request: Request) -> None:
+        old_token = request.cookies.get(PROFILE_SESSION_COOKIE)
+        if old_token:
+            app.state.auth_sessions.pop(old_token, None)
+        token = secrets.token_urlsafe(32)
+        app.state.auth_sessions[token] = time.time() + PROFILE_SESSION_MAX_AGE
+        response.set_cookie(
+            PROFILE_SESSION_COOKIE,
+            token,
+            max_age=PROFILE_SESSION_MAX_AGE,
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https",
+            path="/",
         )
 
     async def stop_active_run(session_id: str) -> bool:
@@ -378,15 +498,85 @@ def create_app(
         return FileResponse(Path(__file__).parent / "dashboard" / "index.html")
 
     @app.get("/api/status")
-    async def status():
+    async def status(request: Request):
         provider = store.get_provider()
+        token = request.cookies.get(PROFILE_SESSION_COOKIE)
+        expires_at = app.state.auth_sessions.get(token)
         return {
             "configured": app.state.client is not None,
             "has_provider": provider is not None,
             "model": app.state.default_model,
             "base_url": provider["base_url"] if provider else "",
+            "permission": store.get_permission_mode(),
             "credential_error": app.state.provider_error,
+            "profile_exists": store.has_profile(),
+            "authenticated": expires_at is not None and expires_at > time.time(),
         }
+
+    @app.post("/api/permission")
+    async def set_permission(request: PermissionModeRequest):
+        store.set_permission_mode(request.permission)
+        return {"permission": request.permission}
+
+    @app.post("/api/auth/create")
+    async def create_profile_account(
+        request: CreateProfileRequest,
+        http_request: Request,
+    ):
+        if store.has_profile():
+            raise HTTPException(status_code=409, detail="A profile already exists.")
+        profile = _normalized_profile(request)
+        password_salt, password_hash = _hash_profile_password(request.password)
+        try:
+            store.create_profile(profile, password_salt, password_hash)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        response = JSONResponse({"created": True})
+        set_profile_session(response, http_request)
+        return response
+
+    @app.post("/api/auth/login")
+    async def login(request: LoginRequest, http_request: Request):
+        credentials = store.get_profile_credentials()
+        if credentials is None or not _verify_profile_password(
+            request.password, *credentials
+        ):
+            raise HTTPException(status_code=401, detail="Incorrect password.")
+        response = JSONResponse({"authenticated": True})
+        set_profile_session(response, http_request)
+        return response
+
+    @app.post("/api/auth/logout")
+    async def logout(request: Request):
+        token = request.cookies.get(PROFILE_SESSION_COOKIE)
+        if token:
+            app.state.auth_sessions.pop(token, None)
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie(PROFILE_SESSION_COOKIE, path="/", samesite="strict")
+        return response
+
+    @app.get("/api/profile")
+    async def profile():
+        return {"profile": store.get_profile()}
+
+    @app.put("/api/profile")
+    async def update_profile(request: ProfileRequest):
+        try:
+            store.update_profile(_normalized_profile(request))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"profile": store.get_profile()}
+
+    @app.post("/api/profile/password")
+    async def change_profile_password(request: ChangePasswordRequest):
+        credentials = store.get_profile_credentials()
+        if credentials is None:
+            raise HTTPException(status_code=409, detail="Create a profile first.")
+        if not _verify_profile_password(request.current_password, *credentials):
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+        password_salt, password_hash = _hash_profile_password(request.new_password)
+        store.update_profile_password(password_salt, password_hash)
+        return {"updated": True}
 
     @app.post("/api/configure")
     async def configure(request: ConfigureRequest):
@@ -425,6 +615,7 @@ def create_app(
             base_url=request.base_url.rstrip("/"),
             api_key=api_key,
             memory=store,
+            mcp_manager=mcp_manager,
         )
         app.state.model_context_windows = {}
         app.state.default_model = request.model
@@ -691,7 +882,10 @@ def create_app(
                         "title": "Understanding your message",
                     }
                 )
-                with use_tool_approval_handler(request_approval):
+                with (
+                    use_tool_permission_mode(store.get_permission_mode()),
+                    use_tool_approval_handler(request_approval),
+                ):
                     result = await client.chat_box(
                         request.model,
                         _agent_input(message, attachments),

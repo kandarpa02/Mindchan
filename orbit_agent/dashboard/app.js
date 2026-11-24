@@ -6,6 +6,7 @@
     activeSessionId: null,
     backgroundRunTimer: null,
     model: "gpt-4o-mini",
+    permission: "auto",
     messages: [],
     pendingAttachments: [],
     currentWorkflow: null,
@@ -14,15 +15,92 @@
     retryJob: null,
     configured: false,
     hasProvider: false,
+    authenticated: false,
+    profileMode: null,
     baseUrl: "",
     contextData: null,
     contextWindows: {},
+    welcomeRequestVersion: 0,
   };
   const CONTEXT_CATEGORIES = [
     {key: "agent_instructions", label: "Agent instructions", color: "instructions"},
     {key: "skills", label: "Skills", color: "skills"},
     {key: "prompt", label: "Prompt", color: "prompt"},
     {key: "history", label: "Prior turns", color: "history"},
+  ];
+  const WELCOME_HEADLINES = [
+    "Let's brainstorm.",
+    "What's today's deal?",
+    "Where should we start?",
+    "Let's untangle this.",
+    "Make a plan that works.",
+    "What's on your mind?",
+    "Let's explore an idea.",
+    "Help me find a fresh angle.",
+    "Ready when you are.",
+    "Let's make progress.",
+    "Pick up where you left off.",
+    "Let's make sense of it.",
+    "Curious about something?",
+    "Let's get practical.",
+    "Turn a thought into a plan.",
+    "Let's think out loud.",
+    "Start with a small step.",
+    "What are you working on?",
+    "Let's map it out.",
+    "Got a problem to solve?",
+    "Let's sketch the possibilities.",
+    "Make room for a new idea.",
+    "Let's find the signal.",
+    "What's the next move?",
+    "Let's build on that.",
+    "Ready to explore?",
+    "Let's find a better way.",
+    "Bring me a question.",
+    "Let's get unstuck.",
+    "Let's shape the idea.",
+    "One good question can start it.",
+    "Let's look closer.",
+    "Let's connect the dots.",
+    "What's worth figuring out?",
+    "Let's get a little creative.",
+    "Make the complicated clearer.",
+    "Let's think this through.",
+    "Let's turn curiosity into action.",
+    "Need a second perspective?",
+    "Let's explore what's possible.",
+    "What's the big idea?",
+    "Let's find a starting point.",
+    "Let's work through the details.",
+    "Ready to make something?",
+    "Let's take the next step.",
+    "Tell me what's on your mind.",
+    "Let's make it actionable.",
+    "Let's test an idea.",
+    "Let's take it one step at a time.",
+    "A little more Orbit.",
+  ];
+  const DEFAULT_SUGGESTIONS = [
+    "Help me think through an idea",
+    "Find a fresh perspective on a problem",
+    "Turn something on my mind into a plan",
+    "Explore a question with me",
+    "Help me get unstuck",
+    "Map out my next step",
+    "Search the web for a topic",
+    "Help me compare a few options",
+    "Summarize something for me",
+    "Remember a detail for later",
+    "Brainstorm a project idea",
+    "Make a plan for today",
+    "Help me write a first draft",
+    "Explain something clearly",
+    "Find a way to simplify this",
+    "Help me prioritize my tasks",
+    "Turn a goal into small steps",
+    "Help me prepare for a conversation",
+    "What should I learn next?",
+    "Let's explore what's possible",
   ];
   const MIME_BY_EXTENSION = {
     txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
@@ -40,6 +118,10 @@
     $("errorBox").classList.remove("hidden");
   }
   function clearError() { $("errorBox").classList.add("hidden"); }
+  function setProfileError(text) {
+    $("profileError").textContent = text;
+    $("profileError").classList.toggle("hidden", !text);
+  }
   function toast(text) {
     const node = document.createElement("div");
     node.className = "toast";
@@ -47,9 +129,69 @@
     $("toastRegion").appendChild(node);
     setTimeout(() => node.remove(), 3800);
   }
+  function applyTheme(theme) {
+    const light = theme === "light";
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+    const toggle = $("themeToggle");
+    const nextMode = light ? "dark" : "light";
+    const label = `Switch to ${nextMode} mode`;
+    toggle.textContent = light ? "☾" : "☼";
+    toggle.title = label;
+    toggle.setAttribute("aria-label", label);
+    document.querySelector('meta[name="color-scheme"]').content = light ? "light" : "dark";
+  }
+  function chooseRandom(items, count = items.length) {
+    const choices = [...items];
+    for (let index = choices.length - 1; index > 0; index--) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      [choices[index], choices[swapIndex]] = [choices[swapIndex], choices[index]];
+    }
+    return choices.slice(0, count);
+  }
+  function setWelcomeHeadline() {
+    $("welcomeTitle").textContent = chooseRandom(WELCOME_HEADLINES, 1)[0];
+  }
+  function renderWelcomeSuggestions(suggestions = chooseRandom(DEFAULT_SUGGESTIONS, 3)) {
+    const container = $("suggestions");
+    container.replaceChildren();
+    for (const suggestion of suggestions) {
+      const button = document.createElement("button");
+      button.className = "suggestion";
+      button.type = "button";
+      button.textContent = suggestion;
+      button.addEventListener("click", () => {
+        $("messageInput").value = suggestion;
+        $("messageInput").focus();
+      });
+      container.appendChild(button);
+    }
+  }
+  function suggestionsForMessages(messages) {
+    const lastUserMessage = [...messages].reverse().find(
+      (message) => message.role === "user" && message.content?.trim(),
+    );
+    if (!lastUserMessage) return chooseRandom(DEFAULT_SUGGESTIONS, 3);
+    const firstLine = lastUserMessage.content.trim().split(/\r?\n/, 1)[0];
+    const topic = firstLine.length > 72
+      ? `${firstLine.slice(0, 69).trimEnd()}…`
+      : firstLine;
+    if (topic.length < 8) return chooseRandom(DEFAULT_SUGGESTIONS, 3);
+    return [
+      `Continue exploring: ${topic}`,
+      `What's a useful next step for ${topic}?`,
+      `Summarize what we've covered about ${topic}`,
+    ];
+  }
   async function request(url, options = {}) {
     const response = await fetch(url, options);
     const payload = await response.json().catch(() => ({}));
+    if (
+      response.status === 401 &&
+      payload.detail === "Unlock your Orbit profile to continue."
+    ) {
+      await showLogin(true);
+      setProfileError("Your local session expired. Enter your password to unlock Orbit.");
+    }
     if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
     return payload;
   }
@@ -736,7 +878,7 @@
     const heading = document.createElement("div");
     heading.className = "workflow-heading";
     const title = document.createElement("span");
-    title.textContent = "Agent workflow";
+    title.textContent = "Workflow";
     const timer = document.createElement("span");
     timer.className = "workflow-timer";
     heading.append(title, timer);
@@ -814,6 +956,35 @@
       });
       row.append(button, remove);
       list.appendChild(row);
+    }
+    if (!state.messages.length) await loadWelcomeSuggestions(chats);
+  }
+  async function loadWelcomeSuggestions(chats) {
+    const requestVersion = ++state.welcomeRequestVersion;
+    const sessionId = state.sessionId;
+    const previousChat = chats.find((chat) => chat.session_id !== sessionId);
+    if (!previousChat) {
+      renderWelcomeSuggestions();
+      return;
+    }
+    try {
+      const {messages} = await request(
+        `/api/chats/${encodeURIComponent(previousChat.session_id)}/messages`,
+      );
+      if (
+        state.welcomeRequestVersion !== requestVersion
+        || state.sessionId !== sessionId
+        || state.messages.length
+      ) return;
+      renderWelcomeSuggestions(suggestionsForMessages(messages));
+    } catch (error) {
+      if (
+        state.welcomeRequestVersion !== requestVersion
+        || state.sessionId !== sessionId
+        || state.messages.length
+      ) return;
+      renderWelcomeSuggestions();
+      toast(`Could not load tailored suggestions: ${error.message}`);
     }
   }
   async function openChat(chat) {
@@ -1182,6 +1353,8 @@
     state.sessionId = crypto.randomUUID();
     state.messages = [];
     state.currentWorkflow = null;
+    setWelcomeHeadline();
+    renderWelcomeSuggestions();
     $("chatTitle").textContent = "New chat";
     renderContext(null);
     $("activity").innerHTML = '<div class="activity-empty">The agent’s steps will appear here as it works.</div>';
@@ -1223,12 +1396,211 @@
       button.textContent = "Save and connect";
     }
   }
+  async function savePermission(event) {
+    const permission = event.target.value;
+    event.target.disabled = true;
+    try {
+      const result = await request("/api/permission", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({permission}),
+      });
+      state.permission = result.permission;
+      toast(`Permission mode set to ${result.permission}`);
+    } catch (error) {
+      event.target.value = state.permission;
+      showError(error.message);
+    } finally {
+      event.target.disabled = false;
+    }
+  }
   function cancelProviderEdit() {
     $("baseUrl").value = state.baseUrl || "https://api.openai.com/v1";
     $("modelName").value = state.model;
     $("apiKey").value = "";
     $("setup").classList.add("hidden");
   }
+  function setProfileMode(mode, profile = null) {
+    state.profileMode = mode;
+    const creating = mode === "create";
+    $("profileTitle").textContent = creating ? "Welcome to Orbit" : "Your profile";
+    $("profileDescription").textContent = creating
+      ? "Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database."
+      : "Update the profile Orbit uses for personalization and local memory.";
+    $("loginForm").classList.add("hidden");
+    $("profileForm").classList.remove("hidden");
+    $("createPasswordField").classList.toggle("hidden", !creating);
+    $("confirmPasswordField").classList.toggle("hidden", !creating);
+    $("currentPasswordField").classList.toggle("hidden", creating);
+    $("newPasswordField").classList.toggle("hidden", creating);
+    $("createPassword").required = creating;
+    $("confirmPassword").required = creating;
+    $("currentPassword").required = false;
+    $("newPassword").required = false;
+    $("saveProfileButton").textContent = creating ? "Create profile" : "Save profile";
+    $("logoutButton").classList.toggle("hidden", creating);
+    $("closeProfileButton").classList.toggle("hidden", creating);
+    $("profileName").value = profile?.display_name || "";
+    $("profileGithub").value = profile?.github_account || "";
+    $("profilePronouns").value = profile?.pronouns || "";
+    $("profileHobbies").value = profile?.hobbies || "";
+    $("profileObjective").value = profile?.objective || "";
+    $("customObjective").value = profile?.custom_objective || "";
+    updateCustomObjective();
+    $("loginPassword").value = "";
+    $("createPassword").value = "";
+    $("confirmPassword").value = "";
+    $("currentPassword").value = "";
+    $("newPassword").value = "";
+    setProfileError("");
+    $("profileSetup").classList.remove("hidden");
+  }
+  function updateCustomObjective() {
+    const custom = $("profileObjective").value === "custom";
+    $("customObjectiveField").classList.toggle("hidden", !custom);
+    $("customObjective").required = custom;
+  }
+  async function showLogin(profileExists) {
+    state.authenticated = false;
+    $("profileButton").classList.add("hidden");
+    $("app").setAttribute("aria-hidden", "true");
+    $("profileTitle").textContent = profileExists ? "Welcome back" : "Welcome to Orbit";
+    $("profileDescription").textContent = profileExists
+      ? "Enter your local password to unlock your Orbit dashboard."
+      : "Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database.";
+    $("profileForm").classList.add("hidden");
+    $("loginForm").classList.toggle("hidden", !profileExists);
+    $("logoutButton").classList.add("hidden");
+    $("closeProfileButton").classList.add("hidden");
+    $("profileSetup").classList.remove("hidden");
+    $("loginPassword").value = "";
+    setProfileError("");
+    if (!profileExists) setProfileMode("create");
+  }
+  async function enterDashboard(provider) {
+    state.authenticated = true;
+    $("app").removeAttribute("aria-hidden");
+    $("profileSetup").classList.add("hidden");
+    $("profileButton").classList.remove("hidden");
+    state.configured = provider.configured;
+    state.hasProvider = provider.has_provider;
+    state.model = provider.model;
+    state.permission = provider.permission || "auto";
+    state.baseUrl = provider.base_url;
+    $("permissionMode").value = state.permission;
+    $("baseUrl").value = state.baseUrl || $("baseUrl").value;
+    $("modelName").value = provider.model;
+    $("apiKey").required = !provider.configured;
+    $("keyOptional").textContent = provider.configured ? "(optional — saved key will be reused)" : "";
+    $("closeSetup").classList.toggle("hidden", !provider.has_provider);
+    if (!provider.configured) $("setup").classList.remove("hidden");
+    if (provider.credential_error) toast(`Could not read the saved OS credential: ${provider.credential_error}`);
+    if (provider.configured) {
+      await loadModels(provider.model);
+      await loadContext();
+    }
+    await Promise.all([loadChats(), loadMemories()]);
+  }
+  async function refreshAuthentication() {
+    const provider = await request("/api/status");
+    if (!provider.profile_exists || !provider.authenticated) {
+      await showLogin(provider.profile_exists);
+      return;
+    }
+    await enterDashboard(provider);
+  }
+  async function saveProfile(event) {
+    event.preventDefault();
+    setProfileError("");
+    const button = $("saveProfileButton");
+    button.disabled = true;
+    const creating = state.profileMode === "create";
+    const profile = {
+      display_name: $("profileName").value,
+      github_account: $("profileGithub").value,
+      pronouns: $("profilePronouns").value,
+      hobbies: $("profileHobbies").value,
+      objective: $("profileObjective").value,
+      custom_objective: $("customObjective").value,
+    };
+    try {
+      if (creating) {
+        const password = $("createPassword").value;
+        if (password !== $("confirmPassword").value) {
+          throw new Error("Passwords do not match.");
+        }
+        await request("/api/auth/create", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({...profile, password}),
+        });
+      } else {
+        await request("/api/profile", {
+          method: "PUT",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(profile),
+        });
+        const newPassword = $("newPassword").value;
+        if (newPassword) {
+          await request("/api/profile/password", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              current_password: $("currentPassword").value,
+              new_password: newPassword,
+            }),
+          });
+        }
+      }
+      const provider = await request("/api/status");
+      await enterDashboard(provider);
+      toast(creating ? "Profile created" : "Profile saved");
+    } catch (error) {
+      setProfileError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+  async function loadProfileEditor() {
+    try {
+      const {profile} = await request("/api/profile");
+      setProfileMode("edit", profile);
+    } catch (error) {
+      showError(error.message);
+    }
+  }
+  $("profileObjective").addEventListener("change", updateCustomObjective);
+  $("profileForm").addEventListener("submit", saveProfile);
+  $("loginForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    setProfileError("");
+    const button = $("loginButton");
+    button.disabled = true;
+    try {
+      await request("/api/auth/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({password: $("loginPassword").value}),
+      });
+      await refreshAuthentication();
+    } catch (error) {
+      setProfileError(error.message);
+    } finally {
+      button.disabled = false;
+      $("loginPassword").value = "";
+    }
+  });
+  $("profileButton").addEventListener("click", loadProfileEditor);
+  $("closeProfileButton").addEventListener("click", () => $("profileSetup").classList.add("hidden"));
+  $("logoutButton").addEventListener("click", async () => {
+    try {
+      await request("/api/auth/logout", {method: "POST"});
+      const provider = await request("/api/status");
+      await showLogin(provider.profile_exists);
+    } catch (error) {
+      setProfileError(error.message);
+    }
+  });
   $("composer").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = $("messageInput");
@@ -1255,12 +1627,6 @@
     readFiles(files);
   });
   $("newChat").addEventListener("click", startNewChat);
-  document.querySelectorAll(".suggestion").forEach((button) => {
-    button.addEventListener("click", () => {
-      $("messageInput").value = button.textContent;
-      $("messageInput").focus();
-    });
-  });
   $("modelSelect").addEventListener("change", async (event) => {
     state.model = event.target.value;
     $("modelName").value = state.model;
@@ -1332,6 +1698,12 @@
   }
   resizePanel(sidebarResizer, "left");
   resizePanel(drawerResizer, "right");
+  $("themeToggle").addEventListener("click", () => {
+    const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(theme);
+    localStorage.setItem("orbit-theme", theme);
+  });
+  applyTheme(document.documentElement.dataset.theme);
   $("drawerToggle").addEventListener("click", () => {
     const collapsed = $("drawer").classList.toggle("collapsed");
     app.classList.toggle("drawer-collapsed", collapsed);
@@ -1345,26 +1717,14 @@
   });
   $("closeSetup").addEventListener("click", cancelProviderEdit);
   $("setupForm").addEventListener("submit", saveProvider);
+  $("permissionMode").addEventListener("change", savePermission);
+
+  setWelcomeHeadline();
+  renderWelcomeSuggestions();
 
   (async () => {
     try {
-      const provider = await request("/api/status");
-      state.configured = provider.configured;
-      state.hasProvider = provider.has_provider;
-      state.model = provider.model;
-      state.baseUrl = provider.base_url;
-      $("baseUrl").value = state.baseUrl || $("baseUrl").value;
-      $("modelName").value = provider.model;
-      $("apiKey").required = !provider.configured;
-      $("keyOptional").textContent = provider.configured ? "(optional — saved key will be reused)" : "";
-      $("closeSetup").classList.toggle("hidden", !state.hasProvider);
-      if (!provider.configured) $("setup").classList.remove("hidden");
-      if (provider.credential_error) toast(`Could not read the saved OS credential: ${provider.credential_error}`);
-      if (provider.configured) {
-        await loadModels(provider.model);
-        await loadContext();
-      }
-      await Promise.all([loadChats(), loadMemories()]);
+      await refreshAuthentication();
     } catch (error) { showError(error.message); }
   })();
 })();

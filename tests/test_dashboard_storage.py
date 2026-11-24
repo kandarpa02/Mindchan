@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import base64
 import json
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,6 +119,23 @@ class FakeCredentials:
 
     def set_password(self, service, username, password):
         self.secrets[(service, username)] = password
+
+
+def create_test_profile(client):
+    response = client.post(
+        "/api/auth/create",
+        json={
+            "display_name": "Test User",
+            "github_account": "test-user",
+            "pronouns": "they/them",
+            "hobbies": "reading and hiking",
+            "objective": "Learn new subjects and skills",
+            "custom_objective": "",
+            "password": "test-profile-password",
+        },
+    )
+    if response.status_code != 200:
+        raise AssertionError(f"Could not create test profile: {response.text}")
 
 
 class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
@@ -338,10 +356,121 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(store.delete_memory(first["id"], "dashboard"))
             store.close()
 
+    async def test_profile_instructions_are_bounded_and_profile_memory_is_synced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            profile = {
+                "display_name": "Orbit User",
+                "github_account": "@orbit-user",
+                "pronouns": "they/them",
+                "hobbies": "reading " * 100,
+                "objective": "custom",
+                "custom_objective": "Build useful tools " * 100,
+            }
+            store.create_profile(profile, "salt", "hash")
+
+            instructions = store.get_profile_instructions()
+            memories = store.search_memories("Orbit User", "dashboard", limit=10)
+            self.assertLessEqual(len(instructions.encode("utf-8")), 1000)
+            self.assertIn("Orbit User", instructions)
+            self.assertIn("Build useful tools", instructions)
+            self.assertTrue(any("GitHub account: @orbit-user" in item["content"] for item in memories))
+            self.assertTrue(any("Main objective: Build useful tools" in item["content"] for item in memories))
+            context = await store.context_usage("profile-chat")
+            self.assertEqual(
+                context["categories"]["agent_instructions"],
+                (
+                    len(
+                        load_agent_instructions(
+                            include_memory_instructions=True,
+                            profile_instructions=instructions,
+                        )
+                    )
+                    + 3
+                )
+                // 4,
+            )
+
+            manual_memory = store.add_memory("dashboard", "Please keep this memory.")
+            store.update_profile(
+                {
+                    **profile,
+                    "display_name": "New Name",
+                    "custom_objective": "Learn design",
+                }
+            )
+            updated_memories = store.search_memories("", "dashboard", limit=10)
+            self.assertFalse(any("Orbit User" in item["content"] for item in updated_memories))
+            self.assertTrue(any("New Name" in item["content"] for item in updated_memories))
+            self.assertTrue(any(item["id"] == manual_memory["id"] for item in updated_memories))
+            store.close()
+
+    def test_profile_authentication_gates_dashboard_apis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                status = client.get("/api/status").json()
+                self.assertFalse(status["profile_exists"])
+                self.assertFalse(status["authenticated"])
+                self.assertEqual(client.get("/api/chats").status_code, 401)
+
+                created = client.post(
+                    "/api/auth/create",
+                    json={
+                        "display_name": "Profile Owner",
+                        "github_account": "owner",
+                        "pronouns": "she/her",
+                        "hobbies": "gardening",
+                        "objective": "Plan my day and manage tasks",
+                        "password": "unique-local-password",
+                    },
+                )
+                self.assertEqual(created.status_code, 200)
+                self.assertNotIn("unique-local-password", created.text)
+                self.assertTrue(created.cookies.get("orbit_dashboard_session"))
+                self.assertEqual(
+                    created.cookies.get("orbit_dashboard_session"),
+                    client.cookies.get("orbit_dashboard_session"),
+                )
+                self.assertEqual(client.get("/api/profile").json()["profile"]["display_name"], "Profile Owner")
+                self.assertEqual(client.get("/api/chats").status_code, 200)
+                self.assertEqual(
+                    client.post(
+                        "/api/auth/create",
+                        json={
+                            "display_name": "Another",
+                            "password": "another-local-password",
+                            "objective": "custom",
+                            "custom_objective": "Learn",
+                        },
+                    ).status_code,
+                    409,
+                )
+
+                client.post("/api/auth/logout")
+                self.assertEqual(client.get("/api/memories").status_code, 401)
+                self.assertEqual(
+                    client.post("/api/auth/login", json={"password": "wrong-password"}).status_code,
+                    401,
+                )
+                login = client.post(
+                    "/api/auth/login",
+                    json={"password": "unique-local-password"},
+                )
+                self.assertEqual(login.status_code, 200)
+                self.assertTrue(client.get("/api/status").json()["authenticated"])
+                self.assertNotIn(
+                    "unique-local-password",
+                    Path(directory, "dashboard.sqlite3").read_bytes().decode(
+                        "latin-1"
+                    ),
+                )
+
     def test_chat_endpoint_streams_and_persists_both_messages(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
             with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
                 fake_client = FakeClient(
                     app.state.store,
                     events=[
@@ -435,10 +564,43 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(fake_client.last_input, "Hello")
                 self.assertIn("/static/app.css", client.get("/").text)
-                self.assertIn("<title>OrbitAgent</title>", client.get("/").text)
-                self.assertIn('id="contextBar"', client.get("/").text)
-                self.assertIn('id="contextLegend"', client.get("/").text)
-                self.assertEqual(client.get("/static/app.js").status_code, 200)
+                dashboard_html = client.get("/").text
+                self.assertIn("<title>OrbitAgent</title>", dashboard_html)
+                self.assertIn('class="app" id="app"', dashboard_html)
+                self.assertIn('id="contextBar"', dashboard_html)
+                self.assertIn('id="contextLegend"', dashboard_html)
+                self.assertIn('id="welcomeTitle"', dashboard_html)
+                self.assertIn('id="themeToggle"', dashboard_html)
+                self.assertIn('<h2>Workflow</h2>', dashboard_html)
+                for redundant_copy in (
+                    ">LOCAL</span>",
+                    "LIVE TRACE",
+                    "Private on this device",
+                    "YOUR LOCAL AI WORKSPACE",
+                    "Agent workflow",
+                    '<button class="suggestion">',
+                ):
+                    self.assertNotIn(redundant_copy, dashboard_html)
+                app_script = client.get("/static/app.js")
+                self.assertEqual(app_script.status_code, 200)
+                self.assertIn("function applyTheme(theme)", app_script.text)
+                self.assertIn('localStorage.setItem("orbit-theme", theme)', app_script.text)
+                self.assertIn("WELCOME_HEADLINES", app_script.text)
+                self.assertIn("A little more Orbit.", app_script.text)
+                self.assertIn("suggestionsForMessages", app_script.text)
+                headline_list = re.search(
+                    r"const WELCOME_HEADLINES = \[(.*?)\n  \];",
+                    app_script.text,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(headline_list)
+                self.assertEqual(
+                    len(re.findall(r'^\s+"', headline_list.group(1), re.MULTILINE)),
+                    50,
+                )
+                app_css = client.get("/static/app.css")
+                self.assertEqual(app_css.status_code, 200)
+                self.assertIn(':root[data-theme="light"]', app_css.text)
                 favicon = client.get("/static/favicon.svg")
                 self.assertEqual(favicon.status_code, 200)
                 self.assertIn("<svg", favicon.text)
@@ -468,6 +630,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 patch("orbit_agent.dashboard._perform_file_action") as perform,
                 TestClient(app, base_url="http://127.0.0.1") as client,
             ):
+                create_test_profile(client)
                 opened = client.post(
                     "/api/files/action",
                     json={"path": "python_tasks/report.pdf", "action": "open"},
@@ -555,6 +718,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_sensitive_action_waits_for_one_time_dashboard_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
+            app.state.store.set_permission_mode("manual")
 
             class ApprovalRun:
                 final_output = "The action is complete."
@@ -632,6 +796,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_stopping_run_cancels_pending_approval(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
+            app.state.store.set_permission_mode("manual")
 
             class ApprovalRun:
                 final_output = ""
@@ -752,6 +917,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
             with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
                 app.state.client = FakeClient(app.state.store)
                 for message in ("first prompt", "later prompt"):
                     response = client.post(
@@ -795,6 +961,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             credentials = FakeCredentials()
             app = create_app(path, credentials=credentials)
             with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
                 configured = client.post(
                     "/api/configure",
                     json={
@@ -816,8 +983,37 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 status = client.get("/api/status").json()
                 self.assertTrue(status["configured"])
                 self.assertTrue(status["has_provider"])
+                self.assertTrue(status["profile_exists"])
+                self.assertFalse(status["authenticated"])
                 self.assertEqual(status["model"], "updated-model")
                 self.assertEqual(status["base_url"], "https://api.example.test/v1")
+                self.assertEqual(status["permission"], "auto")
+                self.assertEqual(client.get("/api/chats").status_code, 401)
+
+    def test_permission_mode_defaults_to_auto_and_persists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dashboard.sqlite3"
+            app = create_app(path)
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
+                self.assertEqual(client.get("/api/status").json()["permission"], "auto")
+                response = client.post(
+                    "/api/permission",
+                    json={"permission": "manual"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"permission": "manual"})
+                self.assertEqual(
+                    client.post(
+                        "/api/permission",
+                        json={"permission": "always"},
+                    ).status_code,
+                    422,
+                )
+
+            restarted = create_app(path)
+            with TestClient(restarted, base_url="http://127.0.0.1") as client:
+                self.assertEqual(client.get("/api/status").json()["permission"], "manual")
 
     def test_existing_provider_can_be_identified_without_available_credential(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -833,6 +1029,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
             with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
                 fake_client = FakeClient(app.state.store)
                 app.state.client = fake_client
                 response = client.post(
@@ -866,6 +1063,13 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 memory = app.state.store.add_memory("dashboard", "Temporary fact")
                 deleted = client.delete(f"/api/memories/{memory['id']}")
                 self.assertEqual(deleted.status_code, 200)
+                remaining = client.get("/api/memories").json()["memories"]
+                self.assertEqual(len(remaining), 1)
+                self.assertIn("User profile: Name: Test User", remaining[0]["content"])
+                self.assertEqual(
+                    client.delete(f"/api/memories/{remaining[0]['id']}").status_code,
+                    200,
+                )
                 self.assertEqual(client.get("/api/memories").json()["memories"], [])
 
 

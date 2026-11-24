@@ -11,6 +11,7 @@ from agents import Session, SQLiteSession
 from agents.items import TResponseInputItem
 
 from ..prompts.base import load_agent_instructions
+from ..prompts.profile import build_profile_instructions, build_profile_memory
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
@@ -150,6 +151,30 @@ class SQLiteStore(StorageProvider):
                 """
             )
             connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_settings (
+                    setting TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dashboard_profile (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    display_name TEXT NOT NULL,
+                    github_account TEXT NOT NULL,
+                    pronouns TEXT NOT NULL,
+                    hobbies TEXT NOT NULL,
+                    objective TEXT NOT NULL,
+                    custom_objective TEXT NOT NULL,
+                    password_salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    profile_memory_id INTEGER
+                )
+                """
+            )
+            connection.execute(
                 "CREATE INDEX IF NOT EXISTS orbit_memories_user ON orbit_memories(user_id)"
             )
             connection.execute(
@@ -223,6 +248,145 @@ class SQLiteStore(StorageProvider):
                 "SELECT base_url, model FROM dashboard_provider WHERE id = 1"
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def set_permission_mode(self, mode: str) -> None:
+        if mode not in {"auto", "manual"}:
+            raise ValueError("Permission mode must be 'auto' or 'manual'.")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO dashboard_settings (setting, value)
+                VALUES ('permission_mode', ?)
+                ON CONFLICT(setting) DO UPDATE SET value = excluded.value
+                """,
+                (mode,),
+            )
+
+    def get_permission_mode(self) -> str:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM dashboard_settings WHERE setting = 'permission_mode'"
+            ).fetchone()
+        return row["value"] if row is not None else "auto"
+
+    def has_profile(self) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM dashboard_profile WHERE id = 1"
+            ).fetchone()
+        return row is not None
+
+    def get_profile(self) -> dict[str, str] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT display_name, github_account, pronouns, hobbies,
+                       objective, custom_objective
+                FROM dashboard_profile WHERE id = 1
+                """
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_profile_credentials(self) -> tuple[str, str] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT password_salt, password_hash FROM dashboard_profile WHERE id = 1"
+            ).fetchone()
+        return (row["password_salt"], row["password_hash"]) if row else None
+
+    def create_profile(
+        self,
+        profile: dict[str, str],
+        password_salt: str,
+        password_hash: str,
+    ) -> None:
+        self._save_profile(profile, password_salt, password_hash, create=True)
+
+    def update_profile(self, profile: dict[str, str]) -> None:
+        credentials = self.get_profile_credentials()
+        if credentials is None:
+            raise ValueError("Create a profile before updating it.")
+        self._save_profile(profile, *credentials, create=False)
+
+    def update_profile_password(self, password_salt: str, password_hash: str) -> None:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE dashboard_profile
+                SET password_salt = ?, password_hash = ?
+                WHERE id = 1
+                """,
+                (password_salt, password_hash),
+            )
+        if cursor.rowcount == 0:
+            raise ValueError("Create a profile before changing its password.")
+
+    def get_profile_instructions(self) -> str:
+        profile = self.get_profile()
+        return build_profile_instructions(profile) if profile else ""
+
+    def _save_profile(
+        self,
+        profile: dict[str, str],
+        password_salt: str,
+        password_hash: str,
+        *,
+        create: bool,
+    ) -> None:
+        memory = build_profile_memory(profile)
+        with self._connection() as connection:
+            old = connection.execute(
+                "SELECT profile_memory_id FROM dashboard_profile WHERE id = 1"
+            ).fetchone()
+            if create and old is not None:
+                raise ValueError("A dashboard profile already exists.")
+            if old is not None and old["profile_memory_id"] is not None:
+                connection.execute(
+                    "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
+                    (old["profile_memory_id"], "dashboard-profile"),
+                )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO orbit_memories (user_id, content, created_at)
+                VALUES (?, ?, ?)
+                """,
+                ("dashboard-profile", memory, datetime.now(timezone.utc).isoformat()),
+            )
+            memory_row = connection.execute(
+                "SELECT id FROM orbit_memories WHERE user_id = ? AND content = ?",
+                ("dashboard-profile", memory),
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO dashboard_profile (
+                    id, display_name, github_account, pronouns, hobbies,
+                    objective, custom_objective, password_salt, password_hash,
+                    profile_memory_id
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    github_account = excluded.github_account,
+                    pronouns = excluded.pronouns,
+                    hobbies = excluded.hobbies,
+                    objective = excluded.objective,
+                    custom_objective = excluded.custom_objective,
+                    password_salt = excluded.password_salt,
+                    password_hash = excluded.password_hash,
+                    profile_memory_id = excluded.profile_memory_id
+                """,
+                (
+                    profile["display_name"],
+                    profile["github_account"],
+                    profile["pronouns"],
+                    profile["hobbies"],
+                    profile["objective"],
+                    profile["custom_objective"],
+                    password_salt,
+                    password_hash,
+                    memory_row["id"],
+                ),
+            )
 
     def list_chats(self) -> list[dict[str, str]]:
         with self._connection() as connection:
@@ -491,7 +655,8 @@ class SQLiteStore(StorageProvider):
             else 0
         )
         instructions = load_agent_instructions(
-            include_memory_instructions=hasattr(self, "add_memory")
+            include_memory_instructions=hasattr(self, "add_memory"),
+            profile_instructions=self.get_profile_instructions(),
         )
         categories = {
             "agent_instructions": (len(instructions) + 3) // 4,
@@ -529,10 +694,19 @@ class SQLiteStore(StorageProvider):
 
     def delete_memory(self, memory_id: int, user_id: str) -> bool:
         with self._connection() as connection:
-            cursor = connection.execute(
-                "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
-                (memory_id, user_id),
-            )
+            if user_id == "dashboard":
+                cursor = connection.execute(
+                    """
+                    DELETE FROM orbit_memories
+                    WHERE id = ? AND user_id IN (?, ?)
+                    """,
+                    (memory_id, user_id, "dashboard-profile"),
+                )
+            else:
+                cursor = connection.execute(
+                    "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
+                    (memory_id, user_id),
+                )
         return cursor.rowcount > 0
 
     def search_memories(
@@ -544,17 +718,23 @@ class SQLiteStore(StorageProvider):
         terms = list(dict.fromkeys(
             word.lower() for word in re.findall(r"[a-zA-Z0-9_-]{3,}", query)
         ))[:10]
+        user_ids = (
+            (user_id, "dashboard-profile")
+            if user_id == "dashboard"
+            else (user_id,)
+        )
+        user_filter = ", ".join("?" for _ in user_ids)
         with self._connection() as connection:
             if terms:
                 clauses = " OR ".join("lower(content) LIKE ?" for _ in terms)
                 rows = connection.execute(
                     f"""
                     SELECT id, content, created_at FROM orbit_memories
-                    WHERE user_id = ? AND ({clauses})
+                    WHERE user_id IN ({user_filter}) AND ({clauses})
                     ORDER BY created_at DESC
                     LIMIT 100
                     """,
-                    (user_id, *(f"%{term}%" for term in terms)),
+                    (*user_ids, *(f"%{term}%" for term in terms)),
                 ).fetchall()
                 ranked = sorted(
                     rows,
@@ -566,10 +746,11 @@ class SQLiteStore(StorageProvider):
                 return [dict(row) for row in ranked[:limit]]
 
             rows = connection.execute(
-                """
+                f"""
                 SELECT id, content, created_at FROM orbit_memories
-                WHERE user_id = ? ORDER BY created_at DESC LIMIT ?
+                WHERE user_id IN ({user_filter})
+                ORDER BY created_at DESC LIMIT ?
                 """,
-                (user_id, limit),
+                (*user_ids, limit),
             ).fetchall()
         return [dict(row) for row in rows]
