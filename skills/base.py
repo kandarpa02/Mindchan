@@ -4,6 +4,7 @@ from pathlib import Path
 SKILLS_DIR = Path(__file__).resolve().parent
 
 SKILL_DICT = {
+    "multi_agent": SKILLS_DIR / "multi_agent" / "MULTI_AGENT.md",
     "web_search": SKILLS_DIR / "web_search" / "WEB_SEARCH.md",
     "media_download": SKILLS_DIR / "media_download" / "MEDIA_DOWNLOAD.md",
     "programming": SKILLS_DIR / "programming" / "PROGRAMMING.md",
