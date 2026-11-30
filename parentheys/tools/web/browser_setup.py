@@ -21,7 +21,7 @@ async def ensure_chromium(playwright: Playwright) -> None:
         if executable.is_file():
             return
 
-        print("ORBIT: Chromium not found. Installing...")
+        print("Parentheys: Chromium not found. Installing...")
 
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -48,4 +48,4 @@ async def ensure_chromium(playwright: Playwright) -> None:
                 "but the browser executable was not found."
             )
 
-        print("ORBIT: Chromium installed successfully.")
+        print("Parentheys: Chromium installed successfully.")

@@ -1,8 +1,8 @@
 import unittest
 
 from skills.base import format_skill_catalog, load_skill
-from orbit_agent.prompts.base import load_agent_instructions
-from orbit_agent.agents.skill_picker import LoadSkillInput, _load_skill
+from parentheys.prompts.base import load_agent_instructions
+from parentheys.agents.skill_picker import LoadSkillInput, _load_skill
 
 
 class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
@@ -15,7 +15,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("- media-download: Download user-authorized audio or video", catalog)
         self.assertIn(
-            "- programming_skill: Create standalone program files only inside ORBIT's configured workspace",
+            "- programming_skill: Create standalone program files only inside Parentheys's configured workspace",
             catalog,
         )
 
@@ -38,7 +38,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
         content = load_skill("programming_skill")
 
         self.assertIn("one clearly named project folder", content)
-        self.assertIn(r"C:\Users\kanda\orbit_agent\.cache\orbit\workspace", content)
+        self.assertIn(r"C:\Users\kanda\parentheys\.cache\parentheys\workspace", content)
         self.assertIn("`write_file`", content)
         self.assertIn("creates missing parent directories", content)
         self.assertIn("Never use `execute_command`", content)
@@ -63,7 +63,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
             normalized_instructions,
         )
         self.assertIn(
-            'Resolve "it" to the single file or directory ORBIT most recently created',
+            'Resolve "it" to the single file or directory Parentheys most recently created',
             normalized_instructions,
         )
         self.assertIn(

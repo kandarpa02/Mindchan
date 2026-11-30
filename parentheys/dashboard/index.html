@@ -4,11 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>OrbitAgent</title>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <title>ParentheysAgent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wdth,wght@75..100,400;75..100,500;75..100,600&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap" rel="stylesheet">
   <script>
     document.documentElement.dataset.theme =
-      localStorage.getItem("orbit-theme") === "light" ? "light" : "dark";
+      localStorage.getItem("parentheys-theme") === "dark" ? "dark" : "light";
   </script>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
@@ -16,7 +18,7 @@
 <body>
   <div class="app" id="app">
     <aside class="sidebar" id="sidebar">
-      <a class="brand" href="/" aria-label="Orbit home"><span class="orbit-mark">O</span><span>ORBIT</span></a>
+      <a class="brand" href="/" aria-label="Parentheys home"><span>Parentheys</span></a>
       <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
       <div class="side-label">Conversations</div>
       <nav class="chat-list" id="chatList"></nav>
@@ -35,7 +37,6 @@
       </header>
       <section class="messages" id="messages" aria-live="polite">
         <div class="welcome" id="welcome">
-          <div class="welcome-orbit"><span class="orbit-mark">O</span></div>
           <h1 id="welcomeTitle"></h1>
           <p>Think something through, explore a question, or pick up where you left off.</p>
           <div class="suggestions" id="suggestions"></div>
@@ -45,12 +46,14 @@
       <div class="composer-wrap">
         <form class="composer" id="composer">
           <div class="attachment-list hidden" id="attachmentList"></div>
-          <textarea id="messageInput" rows="1" placeholder="Message Orbit…" aria-label="Message Orbit"></textarea>
+          <div class="selected-skills hidden" id="selectedSkills" role="list" aria-label="Selected skills"></div>
+          <div class="skill-picker hidden" id="skillPicker" role="listbox" aria-label="Available skills"></div>
+          <textarea id="messageInput" rows="1" placeholder="Message Parentheys…" aria-label="Message Parentheys" aria-controls="skillPicker" aria-expanded="false" aria-autocomplete="list"></textarea>
           <div class="composer-bottom">
             <div class="composer-tools">
               <button type="button" class="attach-button" id="attachButton" title="Attach files" aria-label="Attach files">＋</button>
               <input id="fileInput" type="file" multiple hidden accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml,.log,.toml,.ini,.png,.jpg,.jpeg,.gif,.webp">
-              <span class="composer-hint">Attach text or images · Enter to send</span>
+              <span class="composer-hint">Attach text or images · /skill for skills · Enter to send</span>
             </div>
             <div class="composer-actions">
               <button class="stop-button hidden" id="stopButton" type="button" aria-label="Stop current response">■ Stop</button>
@@ -79,30 +82,30 @@
       <div class="section-label">Skills</div>
       <div class="skills" id="skills"><div class="activity-empty">Skills load when the task needs them.</div></div>
       <div class="section-label memories-label">Saved memories <span id="memoryCount"></span></div>
-      <div class="memory-list" id="memories"><div class="activity-empty">Ask Orbit to remember something useful.</div></div>
+      <div class="memory-list" id="memories"><div class="activity-empty">Ask Parentheys to remember something useful.</div></div>
     </aside>
   </div>
 
   <div class="setup hidden" id="setup">
     <form class="setup-card" id="setupForm">
       <button type="button" class="setup-close icon-button hidden" id="closeSetup" aria-label="Close settings">×</button>
-      <div class="setup-title"><span class="orbit-mark">O</span><h1>Connect your model</h1></div>
+      <div class="setup-title"><h1>Connect your model</h1></div>
       <p>Use an OpenAI-compatible provider. Your API key is kept in your operating system's credential store.</p>
       <div class="field"><label for="baseUrl">Provider URL</label><input id="baseUrl" value="https://api.openai.com/v1" placeholder="https://api.example.com/v1" required></div>
       <div class="field"><label for="apiKey">API key <span class="field-optional" id="keyOptional"></span></label><input id="apiKey" type="password" autocomplete="new-password" placeholder="Stored securely by your OS"></div>
       <div class="field"><label for="modelName">Default model</label><input id="modelName" value="gpt-4o-mini" placeholder="Model ID" required></div>
       <div class="field"><label for="permissionMode">Permission</label><select id="permissionMode"><option value="auto">Auto — run tools without approval prompts</option><option value="manual">Manual — approve each sensitive action</option></select></div>
       <button class="connect-button" id="connectButton">Save and connect</button>
-      <div class="setup-note">Provider URL and model are stored in Orbit's local database. API keys use your OS credential manager.</div>
+      <div class="setup-note">Provider URL and model are stored in Parentheys's local database. API keys use your OS credential manager.</div>
     </form>
   </div>
   <div class="setup hidden" id="profileSetup">
     <section class="setup-card profile-card" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
-      <div class="setup-title"><span class="orbit-mark">O</span><h1 id="profileTitle">Welcome to Orbit</h1></div>
-      <p id="profileDescription">Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database.</p>
+      <div class="setup-title"><h1 id="profileTitle">Welcome to Parentheys</h1></div>
+      <p id="profileDescription">Create a local profile to personalize Parentheys. Your profile stays in this dashboard's local database.</p>
       <form id="loginForm" class="hidden">
         <div class="field"><label for="loginPassword">Password</label><input id="loginPassword" type="password" autocomplete="current-password" required></div>
-        <button class="connect-button" id="loginButton">Unlock Orbit</button>
+        <button class="connect-button" id="loginButton">Unlock Parentheys</button>
       </form>
       <form id="profileForm" class="hidden">
         <div class="profile-fields">
@@ -111,7 +114,7 @@
           <div class="field"><label for="profilePronouns">Pronouns <span class="field-optional">optional</span></label><input id="profilePronouns" maxlength="120" placeholder="e.g. they/them"></div>
           <div class="field"><label for="profileHobbies">Hobbies and interests <span class="field-optional">optional</span></label><textarea id="profileHobbies" maxlength="500" rows="2" placeholder="What do you enjoy?"></textarea></div>
           <div class="field">
-            <label for="profileObjective">Main objective for using Orbit</label>
+            <label for="profileObjective">Main objective for using Parentheys</label>
             <select id="profileObjective" required>
               <option value="">Choose an objective…</option>
               <optgroup label="Personal productivity">
@@ -156,7 +159,7 @@
               <option value="custom">Other — write my own</option>
             </select>
           </div>
-          <div class="field hidden" id="customObjectiveField"><label for="customObjective">Your objective</label><textarea id="customObjective" maxlength="500" rows="2" placeholder="What would you like Orbit to help you with?"></textarea></div>
+          <div class="field hidden" id="customObjectiveField"><label for="customObjective">Your objective</label><textarea id="customObjective" maxlength="500" rows="2" placeholder="What would you like Parentheys to help you with?"></textarea></div>
         </div>
         <div class="field" id="createPasswordField"><label for="createPassword">Create a local password</label><input id="createPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"><span class="field-optional">At least 8 characters. This unlocks this local dashboard; it is not sent to GitHub or your model provider.</span></div>
         <div class="field" id="confirmPasswordField"><label for="confirmPassword">Confirm password</label><input id="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"></div>
@@ -166,8 +169,8 @@
       </form>
       <div class="profile-error hidden" id="profileError" role="alert"></div>
       <button class="profile-logout hidden" id="closeProfileButton" type="button">Cancel</button>
-      <button class="profile-logout hidden" id="logoutButton" type="button">Lock Orbit</button>
-      <div class="setup-note">Your profile and password hash stay in Orbit's local database. GitHub is optional profile information only.</div>
+      <button class="profile-logout hidden" id="logoutButton" type="button">Lock Parentheys</button>
+      <div class="setup-note">Your profile and password hash stay in Parentheys's local database. GitHub is optional profile information only.</div>
     </section>
   </div>
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>

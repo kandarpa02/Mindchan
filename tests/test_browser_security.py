@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from orbit_agent.tools.web.browser_service import BrowserSession
-from orbit_agent.tools.web.schemas import BrowserArgs
-from orbit_agent.tools.web.security import validate_browser_url
+from parentheys.tools.web.browser_service import BrowserSession
+from parentheys.tools.web.schemas import BrowserArgs
+from parentheys.tools.web.security import validate_browser_url
 
 
 class BrowserUrlValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -35,7 +35,7 @@ class BrowserUrlValidationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             url = "https://example.com"
             with patch(
-                "orbit_agent.tools.web.security.validate_public_url",
+                "parentheys.tools.web.security.validate_public_url",
                 new=AsyncMock(return_value=url),
             ) as validate_public_url:
                 self.assertEqual(

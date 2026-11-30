@@ -1,1 +1,1 @@
-"""ORBIT web and browser tool package."""
+"""Parentheys web and browser tool package."""

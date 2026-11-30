@@ -38,7 +38,7 @@ class DeleteMemoryInput(BaseModel):
     memory_id: int = Field(gt=0)
 
 
-class OrbitClient:
+class ParentheysClient:
 
     def __init__(
         self,
@@ -144,7 +144,7 @@ class OrbitClient:
             ),
         )
         return Agent(
-            "Orbit",
+            "Parentheys",
             model=model,
             instructions=instructions,
             tools=tools,

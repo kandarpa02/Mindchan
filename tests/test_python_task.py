@@ -4,13 +4,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from main.tools.python_task import (
+from parentheys.tools.python_task import (
     PythonTaskArgs,
     _python_in_venv,
     _task_environment,
     run_python_task,
 )
-from main.tools.python_task import TASK_WORKSPACE
+from parentheys.tools.python_task import TASK_WORKSPACE
 
 
 class PythonTaskTests(unittest.IsolatedAsyncioTestCase):
@@ -24,16 +24,16 @@ class PythonTaskTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(_python_in_venv(venv_path), expected)
 
-    def test_task_environment_does_not_inherit_orbit_secrets(self):
-        with patch.dict(os.environ, {"ORBIT_API_KEY": "secret-value"}):
+    def test_task_environment_does_not_inherit_parentheys_secrets(self):
+        with patch.dict(os.environ, {"PARENTHEYS_API_KEY": "secret-value"}):
             environment = _task_environment("C:/temp/task", Path("C:/temp/task/venv"))
 
-        self.assertNotIn("ORBIT_API_KEY", environment)
+        self.assertNotIn("PARENTHEYS_API_KEY", environment)
         self.assertEqual(environment["TEMP"], "C:/temp/task")
 
     async def test_runs_script_in_temporary_virtual_environment(self):
         with patch(
-            "main.tools.python_task._execute",
+            "parentheys.tools.python_task._execute",
             new=AsyncMock(
                 side_effect=[
                     (0, "", False),
@@ -51,7 +51,7 @@ class PythonTaskTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reports_virtual_environment_setup_failure(self):
         with patch(
-            "main.tools.python_task._execute",
+            "parentheys.tools.python_task._execute",
             new=AsyncMock(return_value=(1, "ensurepip unavailable", False)),
         ):
             result = await run_python_task(PythonTaskArgs(code="print('ok')"))

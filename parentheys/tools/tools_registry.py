@@ -82,7 +82,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "read_file",
             (
-                "Read a UTF-8 text file from the ORBIT workspace or an "
+                "Read a UTF-8 text file from the Parentheys workspace or an "
                 "explicitly configured read-only directory. External "
                 "directories are read-only."
             ),
@@ -94,7 +94,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "write_file",
             (
-                "Create or overwrite a file inside the ORBIT workspace only. "
+                "Create or overwrite a file inside the Parentheys workspace only. "
                 "Use this tool for file creation or full-file changes; it "
                 "creates any missing parent directories."
             ),
@@ -107,7 +107,7 @@ def get_system_tools() -> list[FunctionTool]:
             "create_directory",
             (
                 "Create a directory and any missing parent directories inside "
-                "the ORBIT workspace only. Use this instead of execute_command "
+                "the Parentheys workspace only. Use this instead of execute_command "
                 "or shell commands for directory creation."
             ),
             CreateDirectoryArgs,
@@ -118,7 +118,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "delete_file",
             (
-                "Delete one file inside the ORBIT workspace. The path may be "
+                "Delete one file inside the Parentheys workspace. The path may be "
                 "workspace-relative or absolute, but absolute paths outside "
                 "the workspace are rejected. Directories cannot be deleted. "
                 "Use this instead of execute_command for file deletion."
@@ -132,7 +132,7 @@ def get_system_tools() -> list[FunctionTool]:
             "delete_directory",
             (
                 "Recursively delete one explicitly requested directory and "
-                "its contents inside the ORBIT workspace. Accepts a "
+                "its contents inside the Parentheys workspace. Accepts a "
                 "workspace-relative or absolute path; paths outside the "
                 "workspace, the workspace root itself, and symbolic links "
                 "are rejected. On Windows, read-only files are made writable "
@@ -147,7 +147,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "search_files",
             (
-                "Search file contents inside the ORBIT workspace and "
+                "Search file contents inside the Parentheys workspace and "
                 "configured read-only directories. This searches contents, "
                 "not filenames."
             ),
@@ -159,7 +159,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "list_directory",
             (
-                "List files and directories inside the ORBIT workspace "
+                "List files and directories inside the Parentheys workspace "
                 "or configured read-only directories."
             ),
             ListDirectoryArgs,
@@ -178,7 +178,7 @@ def get_system_tools() -> list[FunctionTool]:
         create_tool(
             "execute_command",
             (
-                "Execute an allowlisted command with the ORBIT workspace "
+                "Execute an allowlisted command with the Parentheys workspace "
                 "as its working directory. This is not an OS sandbox; "
                 "commands may access files outside the workspace. This runs "
                 "an executable directly, not through a shell; the executable "
@@ -199,12 +199,12 @@ def get_system_tools() -> list[FunctionTool]:
             "run_python_task",
             (
                 "Run a Python script in a temporary per-task virtual "
-                "environment using ORBIT's host Python. Packages installed "
+                "environment using Parentheys's host Python. Packages installed "
                 "during the task are temporary. The script can read and write "
-                "files permitted to the ORBIT process and has network access; "
-                "this is not an OS sandbox. ORBIT environment variables are "
+                "files permitted to the Parentheys process and has network access; "
+                "this is not an OS sandbox. Parentheys environment variables are "
                 "not passed to the script. Its working directory is the "
-                "persistent ORBIT workspace's python_tasks directory; use "
+                "persistent Parentheys workspace's python_tasks directory; use "
                 "relative filenames there without a python_tasks/ prefix. "
                 "File tools resolve relative paths from the main workspace, "
                 "so use python_tasks/<filename> with them. Do not use this "
@@ -250,7 +250,7 @@ from .web.web_service import fetch_webpage, search_web
 
 
 def get_web_tools():
-    """Build ORBIT's two top-level web tools using its shared tool factory."""
+    """Build Parentheys's two top-level web tools using its shared tool factory."""
 
     async def web_handler(args: WebArgs) -> str:
         if args.action == "search":
@@ -274,11 +274,11 @@ def get_web_tools():
         create_tool(
             "browser",
             (
-                "Control ORBIT's persistent headless Playwright browser. "
+                "Control Parentheys's persistent headless Playwright browser. "
                 "Actions: navigate (url), snapshot, click (selector), type "
                 "(selector and text), screenshot, execute (page-scoped JavaScript "
                 "expression). Navigation supports public HTTP(S) URLs and files "
-                "inside ORBIT's workspace; local/private network hosts remain blocked. "
+                "inside Parentheys's workspace; local/private network hosts remain blocked. "
                 "The browser persists across tool calls. "
                 "JavaScript runs only in the current webpage, not in Python or a shell."
             ),

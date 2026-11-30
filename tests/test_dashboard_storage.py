@@ -9,25 +9,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from openai.types.responses import ResponseCompletedEvent
 from openai.types.model import Model
 
-from orbit_agent.dashboard import (
+from parentheys.dashboard import (
     ChatRequest,
     ToolApprovalDecision,
+    _agent_input,
     create_app,
     render_markdown,
 )
-from orbit_agent.agents.storage import SQLiteStore
-from orbit_agent.agents.workflow import OrbitClient
-from orbit_agent.prompts.base import load_agent_instructions
-from orbit_agent.tools.approval import request_tool_approval
+from parentheys.agents.storage import SQLiteStore
+from parentheys.agents.workflow import ParentheysClient
+from parentheys.prompts.base import load_agent_instructions
+from skills.base import list_skills, load_skill
+from parentheys.tools.approval import request_tool_approval
 from openai.types.responses import ResponseTextDeltaEvent
 
 
 class FakeRun:
-    final_output = "Hello from Orbit"
+    final_output = "Hello from Parentheys"
 
     def __init__(self, store, session_id, user_id, message, events=None):
         self.store = store
@@ -139,6 +142,68 @@ def create_test_profile(client):
 
 
 class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skill_catalog_api_lists_existing_skills(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(
+                Path(directory) / "dashboard.sqlite3",
+                credentials=FakeCredentials(),
+            )
+            endpoint = next(
+                route.endpoint
+                for route in app.routes
+                if getattr(route, "path", None) == "/api/skills"
+            )
+            response = await endpoint()
+
+        self.assertEqual(response, {"skills": list_skills()})
+
+    def test_selected_skill_instructions_are_added_to_agent_input(self):
+        programming_instructions = load_skill("programming")
+        search_instructions = load_skill("web_search")
+
+        self.assertEqual(_agent_input("Build a tool.", []), "Build a tool.")
+        agent_input = _agent_input(
+            "Build a tool.",
+            [],
+            [
+                ("programming", programming_instructions),
+                ("web_search", search_instructions),
+            ],
+        )
+
+        self.assertIn("skills explicitly selected", agent_input)
+        self.assertIn("<selected_skills>", agent_input)
+        self.assertIn(programming_instructions, agent_input)
+        self.assertIn(search_instructions, agent_input)
+        self.assertTrue(agent_input.endswith("User request:\nBuild a tool."))
+
+    async def test_invalid_or_duplicate_selected_skills_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(
+                Path(directory) / "dashboard.sqlite3",
+                credentials=FakeCredentials(),
+            )
+            app.state.client = object()
+            endpoint = next(
+                route.endpoint
+                for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            for selected_skills in (
+                ["not-a-skill"],
+                ["programming", "programming"],
+            ):
+                with self.assertRaises(HTTPException) as exception:
+                    await endpoint(
+                        ChatRequest(
+                            session_id="test-chat",
+                            message="Build a tool.",
+                            model="test-model",
+                            selected_skills=selected_skills,
+                        )
+                    )
+                self.assertEqual(exception.exception.status_code, 422)
+
     async def test_context_usage_breaks_down_instructions_skills_prompt_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteStore(Path(directory) / "dashboard.sqlite3")
@@ -205,7 +270,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 owned_by="provider",
             ),
         ]
-        client = object.__new__(OrbitClient)
+        client = object.__new__(ParentheysClient)
         client.client = SimpleNamespace(
             models=SimpleNamespace(
                 list=AsyncMock(return_value=SimpleNamespace(data=models))
@@ -238,7 +303,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_session_and_chat_messages_survive_store_recreation(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "orbit.sqlite3"
+            path = Path(directory) / "parentheys.sqlite3"
             store = SQLiteStore(path)
             session = store.get_session("chat-1", "dashboard")
             await session.add_items([{"role": "user", "content": "hello"}])
@@ -293,7 +358,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_editing_a_turn_truncates_later_session_and_transcript_items(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            store = SQLiteStore(Path(directory) / "parentheys.sqlite3")
             session = store.get_session("chat-1", "dashboard")
             await session.add_items(
                 [
@@ -342,7 +407,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
 
     def test_memory_search_is_scoped_and_deduplicated(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            store = SQLiteStore(Path(directory) / "parentheys.sqlite3")
             first = store.add_memory("dashboard", "My favorite color is green.")
             duplicate = store.add_memory("dashboard", "My favorite color is green.")
             store.add_memory("other-user", "My favorite color is blue.")
@@ -358,10 +423,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_profile_instructions_are_bounded_and_profile_memory_is_synced(self):
         with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteStore(Path(directory) / "orbit.sqlite3")
+            store = SQLiteStore(Path(directory) / "parentheys.sqlite3")
             profile = {
-                "display_name": "Orbit User",
-                "github_account": "@orbit-user",
+                "display_name": "Parentheys User",
+                "github_account": "@parentheys-user",
                 "pronouns": "they/them",
                 "hobbies": "reading " * 100,
                 "objective": "custom",
@@ -370,11 +435,11 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             store.create_profile(profile, "salt", "hash")
 
             instructions = store.get_profile_instructions()
-            memories = store.search_memories("Orbit User", "dashboard", limit=10)
+            memories = store.search_memories("Parentheys User", "dashboard", limit=10)
             self.assertLessEqual(len(instructions.encode("utf-8")), 1000)
-            self.assertIn("Orbit User", instructions)
+            self.assertIn("Parentheys User", instructions)
             self.assertIn("Build useful tools", instructions)
-            self.assertTrue(any("GitHub account: @orbit-user" in item["content"] for item in memories))
+            self.assertTrue(any("GitHub account: @parentheys-user" in item["content"] for item in memories))
             self.assertTrue(any("Main objective: Build useful tools" in item["content"] for item in memories))
             context = await store.context_usage("profile-chat")
             self.assertEqual(
@@ -400,7 +465,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             updated_memories = store.search_memories("", "dashboard", limit=10)
-            self.assertFalse(any("Orbit User" in item["content"] for item in updated_memories))
+            self.assertFalse(any("Parentheys User" in item["content"] for item in updated_memories))
             self.assertTrue(any("New Name" in item["content"] for item in updated_memories))
             self.assertTrue(any(item["id"] == manual_memory["id"] for item in updated_memories))
             store.close()
@@ -427,10 +492,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(created.status_code, 200)
                 self.assertNotIn("unique-local-password", created.text)
-                self.assertTrue(created.cookies.get("orbit_dashboard_session"))
+                self.assertTrue(created.cookies.get("parentheys_dashboard_session"))
                 self.assertEqual(
-                    created.cookies.get("orbit_dashboard_session"),
-                    client.cookies.get("orbit_dashboard_session"),
+                    created.cookies.get("parentheys_dashboard_session"),
+                    client.cookies.get("parentheys_dashboard_session"),
                 )
                 self.assertEqual(client.get("/api/profile").json()["profile"]["display_name"], "Profile Owner")
                 self.assertEqual(client.get("/api/chats").status_code, 200)
@@ -533,7 +598,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertIn('"type": "delta"', response.text)
                 self.assertIn('"type": "markdown"', response.text)
-                self.assertIn("Hello from Orbit", response.text)
+                self.assertIn("Hello from Parentheys", response.text)
                 self.assertIn("Running web", response.text)
                 self.assertIn("Web complete", response.text)
                 self.assertIn("Found three useful pages", response.text)
@@ -555,9 +620,9 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                         },
                         {
                             "role": "assistant",
-                            "content": "Hello from Orbit",
+                            "content": "Hello from Parentheys",
                             "attachments": [],
-                            "html": "<p>Hello from Orbit</p>",
+                            "html": "<p>Hello from Parentheys</p>",
                             "usage": {"input_tokens": 17, "output_tokens": 6},
                         },
                     ],
@@ -565,7 +630,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_client.last_input, "Hello")
                 self.assertIn("/static/app.css", client.get("/").text)
                 dashboard_html = client.get("/").text
-                self.assertIn("<title>OrbitAgent</title>", dashboard_html)
+                self.assertIn("<title>ParentheysAgent</title>", dashboard_html)
                 self.assertIn('class="app" id="app"', dashboard_html)
                 self.assertIn('id="contextBar"', dashboard_html)
                 self.assertIn('id="contextLegend"', dashboard_html)
@@ -584,9 +649,9 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 app_script = client.get("/static/app.js")
                 self.assertEqual(app_script.status_code, 200)
                 self.assertIn("function applyTheme(theme)", app_script.text)
-                self.assertIn('localStorage.setItem("orbit-theme", theme)', app_script.text)
+                self.assertIn('localStorage.setItem("parentheys-theme", theme)', app_script.text)
                 self.assertIn("WELCOME_HEADLINES", app_script.text)
-                self.assertIn("A little more Orbit.", app_script.text)
+                self.assertIn("A little more Parentheys.", app_script.text)
                 self.assertIn("suggestionsForMessages", app_script.text)
                 headline_list = re.search(
                     r"const WELCOME_HEADLINES = \[(.*?)\n  \];",
@@ -601,9 +666,15 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 app_css = client.get("/static/app.css")
                 self.assertEqual(app_css.status_code, 200)
                 self.assertIn(':root[data-theme="light"]', app_css.text)
+                self.assertIn('font-family: "Newsreader", Georgia, serif;', app_css.text)
+                self.assertNotIn("favicon", dashboard_html)
+                self.assertNotIn("parentheys-mark", dashboard_html)
+                self.assertIn(
+                    '<a class="brand" href="/" aria-label="Parentheys home"><span>Parentheys</span></a>',
+                    dashboard_html,
+                )
                 favicon = client.get("/static/favicon.svg")
-                self.assertEqual(favicon.status_code, 200)
-                self.assertIn("<svg", favicon.text)
+                self.assertEqual(favicon.status_code, 404)
                 preview = client.post(
                     "/api/markdown",
                     json={"content": "A **formatted** message"},
@@ -626,8 +697,8 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             outside.write_bytes(b"pdf")
             app = create_app(workspace / "dashboard.sqlite3")
             with (
-                patch("orbit_agent.tools.system.WORKSPACE", workspace),
-                patch("orbit_agent.dashboard._perform_file_action") as perform,
+                patch("parentheys.tools.system.WORKSPACE", workspace),
+                patch("parentheys.dashboard._perform_file_action") as perform,
                 TestClient(app, base_url="http://127.0.0.1") as client,
             ):
                 create_test_profile(client)
@@ -945,7 +1016,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     [(item["role"], item["content"]) for item in messages],
                     [
                         ("user", "corrected prompt"),
-                        ("assistant", "Hello from Orbit"),
+                        ("assistant", "Hello from Parentheys"),
                     ],
                 )
                 items = await app.state.store.get_session(

@@ -12,7 +12,7 @@ from .browser_setup import ensure_chromium
 
 
 class BrowserSession:
-    """One persistent browser context shared by ORBIT browser tool calls."""
+    """One persistent browser context shared by Parentheys browser tool calls."""
 
     def __init__(self) -> None:
         self._playwright: Any = None
@@ -97,7 +97,7 @@ class BrowserSession:
                 if args.action == "screenshot":
                     screenshot_dir = WORKSPACE / "browser_screenshots"
                     screenshot_dir.mkdir(parents=True, exist_ok=True)
-                    filename = f"orbit-{time_ns()}.png"
+                    filename = f"parentheys-{time_ns()}.png"
                     path = screenshot_dir / filename
                     await page.screenshot(path=str(path), full_page=True)
                     return f"Screenshot saved: {path}"

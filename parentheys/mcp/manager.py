@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 
 class MCPManager:
     def __init__(self, config_dir: str | Path | None = None) -> None:
-        configured_dir = config_dir or os.environ.get("ORBIT_MCP_CONFIG_DIR")
+        configured_dir = config_dir or os.environ.get("PARENTHEYS_MCP_CONFIG_DIR")
         self.config_dir = Path(configured_dir).expanduser() if configured_dir else (
-            Path.home() / ".orbit" / "mcp_servers"
+            Path.home() / ".parentheys" / "mcp_servers"
         )
         self.connections: dict[str, MCPServerConnection] = {}
         self._all_tools: list[FunctionTool] = []

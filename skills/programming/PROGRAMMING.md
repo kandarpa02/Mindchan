@@ -1,11 +1,11 @@
 ---
 name: programming
-description: "Use this skill for any software-engineering task: writing, editing, refactoring, debugging, or reviewing code in any language or framework. Covers planning, surgical edits, test/lint/typecheck verification, and git discipline. Tuned for an ORBIT agent installation: uses ORBIT's workspace, file-system tools (write_file, patch_file, create_directory, delete_file, delete_directory), and browser preview. Synthesizes conventions from Claude Code, Google Antigravity, Cursor, AGENTS.md, and Aider."
+description: "Use this skill for any software-engineering task: writing, editing, refactoring, debugging, or reviewing code in any language or framework. Covers planning, surgical edits, test/lint/typecheck verification, and git discipline. Tuned for an Parentheys agent installation: uses Parentheys's workspace, file-system tools (write_file, patch_file, create_directory, delete_file, delete_directory), and browser preview. Synthesizes conventions from Claude Code, Google Antigravity, Cursor, AGENTS.md, and Aider."
 ---
 
 # Programming Skill
 
-A general-purpose coding skill for an ORBIT agent installation. Apply these rules to every
+A general-purpose coding skill for an Parentheys agent installation. Apply these rules to every
 software-engineering task the agent touches, regardless of language or framework. Keep this
 skill loaded for the duration of the task; re-read the relevant section before each phase
 (plan, edit, verify, commit).
@@ -34,14 +34,14 @@ that stalls.
 - **Apply project-specific conventions.** Read `AGENTS.md` or any equivalent at the project root and at the
   nearest parent of the file you're editing. The closest file wins.
 
-## 2. ORBIT workspace, paths, and file tools
+## 2. Parentheys workspace, paths, and file tools
 
-This skill runs inside an ORBIT agent installation. The rules in this section override the
+This skill runs inside an Parentheys agent installation. The rules in this section override the
 generic defaults in later sections whenever they conflict.
 
 ### 2.1 Workspace and paths
-- The project root is ORBIT's configured workspace. In this installation it is
-  `**\orbit_agent\.cache\orbit\workspace`. Treat it as the only legal root for
+- The project root is Parentheys's configured workspace. In this installation it is
+  `**\parentheys\.cache\parentheys\workspace`. Treat it as the only legal root for
   project files.
 - Always use project-relative paths such as `three-body-simulation/index.html`. Never write
   project files into the workspace root itself, into an OS or global directory, or into the
@@ -59,8 +59,8 @@ generic defaults in later sections whenever they conflict.
   to the project folder.
 - Always report the resulting workspace paths clearly when you finish.
 
-### 2.2 File operations — ORBIT system tools only, never shell
-- Use ORBIT's dedicated system tools with workspace-relative paths for all project file and
+### 2.2 File operations — Parentheys system tools only, never shell
+- Use Parentheys's dedicated system tools with workspace-relative paths for all project file and
   directory changes: `write_file`, `patch_file`, `create_directory`, `delete_file`, and
   `delete_directory`.
 - `write_file` creates missing parent directories, so explicit `create_directory` is rarely
@@ -68,11 +68,11 @@ generic defaults in later sections whenever they conflict.
 - Never use `execute_command`, `run_python_task`, or shell commands to create, modify, or
   delete project files or directories. Shell is for running tests, builds, lint, git — not
   for filesystem writes.
-- For reading and searching, use ORBIT's read and search system tools; do not shell out to
+- For reading and searching, use Parentheys's read and search system tools; do not shell out to
   `cat`, `head`, `tail`, `find`, or `grep`.
 
 ### 2.3 Browser preview and visual verification
-- ORBIT's browser can open files inside its configured workspace via a correctly formed
+- Parentheys's browser can open files inside its configured workspace via a correctly formed
   `file://` URL. Use this to preview local HTML.
 - Do not use `file://` for paths outside the workspace.
 - The browser supports public `http://` and `https://` URLs but blocks local and private
@@ -102,7 +102,7 @@ Every non-trivial task moves through these phases. Skipping a phase produces bro
   the imports, the call sites) to mimic the local style.
 - Before creating a new component/module, look at 1-2 existing ones of the same kind and
   follow their structure. Do not invent a new pattern.
-- Use ORBIT's search tool to find usages before changing a signature. Renaming a function
+- Use Parentheys's search tool to find usages before changing a signature. Renaming a function
   without checking call sites is a bug.
 
 ### 3.3 Edit (surgical, not surgical-rewrite)
@@ -129,7 +129,7 @@ Fix every failure before declaring the task done. If a test fails and the failur
 genuinely pre-existing and unrelated, say so explicitly with evidence — do not silently
 ignore it.
 
-For HTML/web changes, open the resulting file via `file://` in ORBIT's browser for visual
+For HTML/web changes, open the resulting file via `file://` in Parentheys's browser for visual
 verification. Do not claim the UI works unless the browser actually loaded the page.
 
 ### 3.5 Report (concise, complete)
@@ -148,9 +148,9 @@ verification. Do not claim the UI works unless the browser actually loaded the p
 - **Chain dependent commands.** If command B depends on command A succeeding, run them in
   a single `execute_command` call joined by `&&` (`cd repo && npm test`). Use `;` only
   when you don't care if the earlier command failed.
-- **Use the right tool.** For project file and directory changes, use ORBIT's `write_file`,
+- **Use the right tool.** For project file and directory changes, use Parentheys's `write_file`,
   `patch_file`, `create_directory`, `delete_file`, `delete_directory` — never
-  `execute_command`, `run_python_task`, or shell. For reading and searching, use ORBIT's
+  `execute_command`, `run_python_task`, or shell. For reading and searching, use Parentheys's
   read/search system tools, not bash `cat`/`find`/`grep`/`sed`/`awk`/`echo`.
 - **Don't repeat long scripts inline.** Scripts longer than ~10 lines go to a file in the
   project (`scripts/<name>.py`) and run from there. Patch the file with `patch_file` and
@@ -257,6 +257,6 @@ These are sane defaults for when the project has no explicit rule. If the projec
 - Do not use `execute_command`, `run_python_task`, or shell to create, modify, or delete
   project files — use `write_file` / `patch_file` / `create_directory` / `delete_file` /
   `delete_directory`.
-- Do not try to preview a local dev server via `http://localhost` — ORBIT's browser blocks
+- Do not try to preview a local dev server via `http://localhost` — Parentheys's browser blocks
   it. Use `file://` on a workspace HTML file instead.
-- Do not claim visual validation unless the ORBIT browser actually loaded the page.
+- Do not claim visual validation unless the Parentheys browser actually loaded the page.

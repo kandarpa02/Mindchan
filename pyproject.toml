@@ -1,6 +1,6 @@
 
 [project]
-name = "orbit"
+name = "parentheys"
 version = "0.1.0"
 description = "Orchestrated Runtime for Behavioral Intelligence and Tasks"
 requires-python = ">=3.11"
@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [project.scripts]
-orbit = "orbit_agent.cli:app"
+parentheys = "parentheys.cli:app"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]
@@ -38,9 +38,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["orbit_agent*", "skills*"]
+include = ["parentheys*", "skills*"]
 exclude = ["workspace*"]
 
 [tool.setuptools.package-data]
-orbit_agent = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "dashboard/*.svg", "prompts/*.md"]
+parentheys = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "dashboard/*.svg", "prompts/*.md"]
 skills = ["**/*.md"]

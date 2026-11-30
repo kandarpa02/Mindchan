@@ -19,7 +19,7 @@ import bleach
 import markdown
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 import keyring
@@ -28,19 +28,28 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from openai.types.responses import ResponseCompletedEvent, ResponseTextDeltaEvent
+from openai.types.responses import (
+    ResponseCompletedEvent,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
+    ResponseReasoningItem,
+    ResponseReasoningSummaryTextDeltaEvent,
+    ResponseReasoningTextDeltaEvent,
+    ResponseTextDeltaEvent,
+)
 
 from .agents.storage import SQLiteStore
-from .agents.workflow import OrbitClient
+from .agents.workflow import ParentheysClient
 from .mcp import MCPManager
 from .tools.approval import use_tool_approval_handler, use_tool_permission_mode
 from .tools.system import resolve_path
+from skills.base import list_skills, load_skill
 
 logger = logging.getLogger(__name__)
-KEYRING_SERVICE = "orbit-dashboard"
+KEYRING_SERVICE = "parentheys-dashboard"
 KEYRING_USERNAME = "default"
 DATABASE_PATH = Path(
-    os.environ.get("ORBIT_DASHBOARD_DB", Path.home() / ".orbit" / "dashboard.sqlite3")
+    os.environ.get("PARENTHEYS_DASHBOARD_DB", Path.home() / ".parentheys" / "dashboard.sqlite3")
 )
 TEXT_ATTACHMENT_TYPES = {
     "text/plain",
@@ -55,7 +64,7 @@ MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_RUN_WORKFLOW_EVENTS = 1000
 MAX_COMPLETED_RUNS = 20
-PROFILE_SESSION_COOKIE = "orbit_dashboard_session"
+PROFILE_SESSION_COOKIE = "parentheys_dashboard_session"
 PROFILE_SESSION_MAX_AGE = 30 * 24 * 60 * 60
 PASSWORD_HASH_ITERATIONS = 310_000
 
@@ -82,6 +91,10 @@ class ChatRequest(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     edit_index: int | None = Field(default=None, ge=0)
     attachments: list[AttachmentRequest] | None = Field(default=None, max_length=8)
+    selected_skills: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(
+        default_factory=list,
+        max_length=10,
+    )
 
 
 class MarkdownRequest(BaseModel):
@@ -196,6 +209,7 @@ class _ActiveChatRun:
     workflow_events: list[dict] = field(default_factory=list)
     workflow_cursor: int = 0
     partial_text: str = ""
+    reasoning_text: str = ""
     pending_approvals: dict[str, _PendingToolApproval] = field(default_factory=dict)
 
 
@@ -313,7 +327,22 @@ def _decode_attachments(
     return decoded
 
 
-def _agent_input(message: str, attachments: list[dict]) -> str | list[dict]:
+def _agent_input(
+    message: str,
+    attachments: list[dict],
+    selected_skills: list[tuple[str, str]] | None = None,
+) -> str | list[dict]:
+    if selected_skills:
+        instructions = "\n\n".join(
+            f"## {name}\n{content}" for name, content in selected_skills
+        )
+        message = (
+            "Apply the full instructions for the skills explicitly selected by the "
+            "user below to this request, while respecting higher-priority system "
+            "instructions.\n\n"
+            f"<selected_skills>\n{instructions}\n</selected_skills>\n\n"
+            f"User request:\n{message}"
+        )
     if not attachments:
         return message
     content = [
@@ -364,6 +393,103 @@ def _message_preview(value, limit: int = 220) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
+def _extract_reasoning_item_text(item) -> str:
+    """Collect readable reasoning text from a ResponseReasoningItem or ReasoningItem payload."""
+    if item is None:
+        return ""
+    parts: list[str] = []
+    for summary_part in getattr(item, "summary", None) or []:
+        text = getattr(summary_part, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+    for content_part in getattr(item, "content", None) or []:
+        text = getattr(content_part, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+    return "\n\n".join(parts)
+
+
+class _ThinkTagSplitter:
+    """Split a leading `<think>...</think>` reasoning block from streamed text."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._mode = "lead"
+        self._buffer = ""
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        if self._mode == "text":
+            return [("text", chunk)]
+        self._buffer += chunk
+        return self._drain()
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buffer:
+            self._mode = "lead"
+            return []
+        kind = "reasoning" if self._mode == "think" else "text"
+        out = [(kind, self._buffer)]
+        self._buffer = ""
+        self._mode = "lead"
+        return out
+
+    def reset(self) -> list[tuple[str, str]]:
+        return self.flush()
+
+    def _drain(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        while self._buffer:
+            if self._mode == "lead":
+                stripped = self._buffer.lstrip()
+                if not stripped:
+                    break
+                if stripped.startswith(self._OPEN_TAG):
+                    self._buffer = stripped[len(self._OPEN_TAG):]
+                    self._mode = "think"
+                    continue
+                if self._OPEN_TAG.startswith(stripped):
+                    break
+                self._mode = "text"
+                out.append(("text", self._buffer))
+                self._buffer = ""
+                break
+
+            if self._mode == "think":
+                close_idx = self._buffer.find(self._CLOSE_TAG)
+                if close_idx != -1:
+                    reasoning_part = self._buffer[:close_idx]
+                    if reasoning_part:
+                        out.append(("reasoning", reasoning_part))
+                    self._buffer = self._buffer[close_idx + len(self._CLOSE_TAG):]
+                    self._mode = "post_think"
+                    continue
+                last_lt = self._buffer.rfind("<")
+                if last_lt != -1 and self._CLOSE_TAG.startswith(self._buffer[last_lt:]):
+                    if last_lt > 0:
+                        out.append(("reasoning", self._buffer[:last_lt]))
+                        self._buffer = self._buffer[last_lt:]
+                    break
+                out.append(("reasoning", self._buffer))
+                self._buffer = ""
+                break
+
+            if self._mode == "post_think":
+                stripped = self._buffer.lstrip()
+                if not stripped:
+                    self._buffer = ""
+                    break
+                self._mode = "text"
+                out.append(("text", stripped))
+                self._buffer = ""
+                break
+
+        return out
+
+
 def create_app(
     database_path: str | Path | None = None,
     credentials=None,
@@ -403,7 +529,7 @@ def create_app(
             await mcp_manager.stop_all()
             store.close()
 
-    app = FastAPI(title="Orbit Dashboard", lifespan=lifespan)
+    app = FastAPI(title="Parentheys Dashboard", lifespan=lifespan)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost"],
@@ -419,7 +545,7 @@ def create_app(
         saved_provider["model"] if saved_provider is not None else "gpt-4o-mini"
     )
     if saved_provider is not None and saved_api_key:
-        app.state.client = OrbitClient(
+        app.state.client = ParentheysClient(
             base_url=saved_provider["base_url"],
             api_key=saved_api_key,
             memory=store,
@@ -441,7 +567,7 @@ def create_app(
                     app.state.auth_sessions.pop(token, None)
                 return JSONResponse(
                     status_code=401,
-                    content={"detail": "Unlock your Orbit profile to continue."},
+                    content={"detail": "Unlock your Parentheys profile to continue."},
                 )
         return await call_next(request)
 
@@ -611,7 +737,7 @@ def create_app(
                 detail=f"Could not save the provider key in the OS credential store: {exc}",
             ) from exc
 
-        app.state.client = OrbitClient(
+        app.state.client = ParentheysClient(
             base_url=request.base_url.rstrip("/"),
             api_key=api_key,
             memory=store,
@@ -653,6 +779,10 @@ def create_app(
             logger.exception("Could not retrieve models from configured LLM")
             raise HTTPException(status_code=502, detail=f"Could not retrieve models: {exc}") from exc
 
+    @app.get("/api/skills")
+    async def skills():
+        return {"skills": list_skills()}
+
     @app.get("/api/chats")
     async def chats():
         return {
@@ -673,6 +803,7 @@ def create_app(
         session_id: str,
         after: int = 0,
         text_after: int = 0,
+        reasoning_after: int = 0,
     ):
         run = active_runs.get(session_id) or completed_runs.get(session_id)
         if run is None:
@@ -683,11 +814,14 @@ def create_app(
                 "workflow_cursor": 0,
                 "partial_text": "",
                 "text_cursor": 0,
+                "reasoning_text": "",
+                "reasoning_cursor": 0,
                 "pending_approvals": [],
             }
         oldest_cursor = run.workflow_cursor - len(run.workflow_events)
         start = max(after, oldest_cursor)
         text_start = max(0, min(text_after, len(run.partial_text)))
+        reasoning_start = max(0, min(reasoning_after, len(run.reasoning_text)))
         return {
             "active": not run.done,
             "started_at": run.started_at,
@@ -695,6 +829,8 @@ def create_app(
             "workflow_cursor": run.workflow_cursor,
             "partial_text": run.partial_text[text_start:],
             "text_cursor": len(run.partial_text),
+            "reasoning_text": run.reasoning_text[reasoning_start:],
+            "reasoning_cursor": len(run.reasoning_text),
             "pending_approvals": [
                 approval.as_dict()
                 for approval in run.pending_approvals.values()
@@ -793,6 +929,14 @@ def create_app(
         message = request.message.strip()
         if not message:
             raise HTTPException(status_code=422, detail="Message cannot be empty.")
+        if len(set(request.selected_skills)) != len(request.selected_skills):
+            raise HTTPException(status_code=422, detail="Selected skills must be unique.")
+        selected_skill_instructions = []
+        try:
+            for name in request.selected_skills:
+                selected_skill_instructions.append((name, load_skill(name)))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         attachments = _decode_attachments(request.attachments)
         async with active_runs_lock:
             existing_run = active_runs.get(request.session_id)
@@ -888,7 +1032,7 @@ def create_app(
                 ):
                     result = await client.chat_box(
                         request.model,
-                        _agent_input(message, attachments),
+                        _agent_input(message, attachments, selected_skill_instructions),
                         session_id=request.session_id,
                         user_id="dashboard",
                     )

@@ -8,11 +8,11 @@ from typing import Any, Awaitable, Callable, Generator, Literal
 ApprovalHandler = Callable[[str, dict[str, Any], str], Awaitable[bool]]
 PermissionMode = Literal["auto", "manual"]
 _approval_handler: ContextVar[ApprovalHandler | None] = ContextVar(
-    "orbit_tool_approval_handler",
+    "parentheys_tool_approval_handler",
     default=None,
 )
 _permission_mode: ContextVar[PermissionMode] = ContextVar(
-    "orbit_tool_permission_mode",
+    "parentheys_tool_permission_mode",
     default="auto",
 )
 
@@ -50,6 +50,6 @@ async def request_tool_approval(
     handler = _approval_handler.get()
     if handler is None:
         raise PermissionError(
-            "This action requires interactive approval in the Orbit dashboard."
+            "This action requires interactive approval in the Parentheys dashboard."
         )
     return await handler(tool_name, arguments, description)

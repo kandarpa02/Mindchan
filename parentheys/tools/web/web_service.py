@@ -37,7 +37,7 @@ async def fetch_webpage(url: str) -> str:
     try:
         await validate_public_url(url)
         timeout = httpx.Timeout(20.0, connect=8.0)
-        headers = {"User-Agent": "ORBIT/1.0 (+web research tool)"}
+        headers = {"User-Agent": "Parentheys/1.0 (+web research tool)"}
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=False,

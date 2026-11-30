@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from main.tools.system import (
+from parentheys.tools.system import (
     DeleteDirectoryArgs,
     DeleteFileArgs,
     delete_directory,
     delete_file,
 )
-from main.tools.tools_registry import get_system_tools
+from parentheys.tools.tools_registry import get_system_tools
 
 
 class DeleteFileTests(unittest.IsolatedAsyncioTestCase):
@@ -29,7 +29,7 @@ class DeleteFileTests(unittest.IsolatedAsyncioTestCase):
             target = task_dir / "beluga_whale_S.jpg"
             target.write_bytes(b"image")
 
-            with patch("main.tools.system.WORKSPACE", workspace):
+            with patch("parentheys.tools.system.WORKSPACE", workspace):
                 result = await delete_file(
                     DeleteFileArgs(path="python_tasks/beluga_whale_S.jpg")
                 )
@@ -43,7 +43,7 @@ class DeleteFileTests(unittest.IsolatedAsyncioTestCase):
             target = workspace / "beluga_whale_S.jpg"
             target.write_bytes(b"image")
 
-            with patch("main.tools.system.WORKSPACE", workspace):
+            with patch("parentheys.tools.system.WORKSPACE", workspace):
                 result = await delete_file(DeleteFileArgs(path=str(target)))
 
             self.assertIn("Deleted file:", result)
@@ -57,7 +57,7 @@ class DeleteFileTests(unittest.IsolatedAsyncioTestCase):
             target = root / "outside.txt"
             target.write_text("keep", encoding="utf-8")
 
-            with patch("main.tools.system.WORKSPACE", workspace):
+            with patch("parentheys.tools.system.WORKSPACE", workspace):
                 with self.assertRaises(PermissionError):
                     await delete_file(DeleteFileArgs(path=str(target)))
 
@@ -69,7 +69,7 @@ class DeleteFileTests(unittest.IsolatedAsyncioTestCase):
             target = workspace / "directory"
             target.mkdir()
 
-            with patch("main.tools.system.WORKSPACE", workspace):
+            with patch("parentheys.tools.system.WORKSPACE", workspace):
                 result = await delete_file(DeleteFileArgs(path=str(target)))
 
             self.assertIn("Cannot delete a directory", result)
@@ -80,14 +80,14 @@ class DeleteDirectoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_recursively_deletes_workspace_directory(self):
             with tempfile.TemporaryDirectory() as temp_dir:
                 workspace = Path(temp_dir)
-                target = workspace / "orbit_agent-main"
+                target = workspace / "parentheys-main"
                 nested = target / "main" / "tools"
                 nested.mkdir(parents=True)
                 (nested / "system.py").write_text("content", encoding="utf-8")
 
-                with patch("main.tools.system.WORKSPACE", workspace):
+                with patch("parentheys.tools.system.WORKSPACE", workspace):
                     result = await delete_directory(
-                        DeleteDirectoryArgs(path="orbit_agent-main")
+                        DeleteDirectoryArgs(path="parentheys-main")
                     )
 
                 self.assertIn("Deleted directory and its contents", result)
@@ -99,7 +99,7 @@ class DeleteDirectoryTests(unittest.IsolatedAsyncioTestCase):
                 marker = workspace / "keep.txt"
                 marker.write_text("keep", encoding="utf-8")
 
-                with patch("main.tools.system.WORKSPACE", workspace):
+                with patch("parentheys.tools.system.WORKSPACE", workspace):
                     result = await delete_directory(DeleteDirectoryArgs(path="."))
 
                 self.assertIn("workspace root", result)
@@ -114,7 +114,7 @@ class DeleteDirectoryTests(unittest.IsolatedAsyncioTestCase):
                 target.mkdir()
                 (target / "keep.txt").write_text("keep", encoding="utf-8")
 
-                with patch("main.tools.system.WORKSPACE", workspace):
+                with patch("parentheys.tools.system.WORKSPACE", workspace):
                     with self.assertRaises(PermissionError):
                         await delete_directory(DeleteDirectoryArgs(path=str(target)))
 
@@ -131,7 +131,7 @@ class DeleteDirectoryTests(unittest.IsolatedAsyncioTestCase):
                 readonly_file.write_text("index", encoding="utf-8")
                 readonly_file.chmod(stat.S_IREAD)
 
-                with patch("main.tools.system.WORKSPACE", workspace):
+                with patch("parentheys.tools.system.WORKSPACE", workspace):
                     result = await delete_directory(
                         DeleteDirectoryArgs(path="clone")
                     )

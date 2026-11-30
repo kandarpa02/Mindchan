@@ -11,7 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="ORBIT_",
+        env_prefix="PARENTHEYS_",
         case_sensitive=False,
         extra="ignore",
     )
@@ -21,7 +21,7 @@ class AgentSettings(BaseSettings):
     api_key: str = Field(default="demo-key")
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000)
-    app_name: str = Field(default="ORBIT")
+    app_name: str = Field(default="Parentheys")
 
     @classmethod
     def from_file(cls, config_path: str | Path | None = None) -> "AgentSettings":
@@ -42,7 +42,7 @@ class AgentSettings(BaseSettings):
                         config[key.strip()] = value.strip().strip('"\'')
 
         values = dict(os.environ)
-        values = {k.lower().replace("orbit_", "", 1): v for k, v in values.items() if k.lower().startswith("orbit_")}
+        values = {k.lower().replace("parentheys_", "", 1): v for k, v in values.items() if k.lower().startswith("parentheys_")}
         config = {**config, **values}
 
         return cls(**config)

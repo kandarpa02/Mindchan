@@ -9,6 +9,12 @@
     permission: "auto",
     messages: [],
     pendingAttachments: [],
+    selectedSkills: [],
+    skillsCatalog: [],
+    skillCommand: null,
+    skillPickerOptions: [],
+    activeSkillOption: 0,
+    skillPickerDismissed: false,
     currentWorkflow: null,
     workflowTimerInterval: null,
     workflowStartedAt: null,
@@ -78,7 +84,7 @@
     "Let's make it actionable.",
     "Let's test an idea.",
     "Let's take it one step at a time.",
-    "A little more Orbit.",
+    "A little more Parentheys.",
   ];
   const DEFAULT_SUGGESTIONS = [
     "Help me think through an idea",
@@ -187,13 +193,151 @@
     const payload = await response.json().catch(() => ({}));
     if (
       response.status === 401 &&
-      payload.detail === "Unlock your Orbit profile to continue."
+      payload.detail === "Unlock your Parentheys profile to continue."
     ) {
       await showLogin(true);
-      setProfileError("Your local session expired. Enter your password to unlock Orbit.");
+      setProfileError("Your local session expired. Enter your password to unlock Parentheys.");
     }
     if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
     return payload;
+  }
+  async function loadSkills() {
+    const {skills} = await request("/api/skills");
+    state.skillsCatalog = skills;
+    if (state.skillCommand) updateSkillPicker();
+  }
+  function renderSelectedSkills() {
+    const target = $("selectedSkills");
+    target.replaceChildren();
+    target.classList.toggle("hidden", !state.selectedSkills.length);
+    state.selectedSkills.forEach((name) => {
+      const chip = document.createElement("span");
+      chip.className = "selected-skill-chip";
+      chip.setAttribute("role", "listitem");
+      const code = document.createElement("code");
+      code.textContent = name;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "selected-skill-remove";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `Remove ${name} skill`);
+      remove.addEventListener("click", () => {
+        state.selectedSkills = state.selectedSkills.filter((skill) => skill !== name);
+        renderSelectedSkills();
+        if (state.skillCommand) updateSkillPicker();
+      });
+      chip.append(code, remove);
+      target.appendChild(chip);
+    });
+  }
+  function closeSkillPicker() {
+    $("skillPicker").classList.add("hidden");
+    $("messageInput").setAttribute("aria-expanded", "false");
+    $("messageInput").removeAttribute("aria-activedescendant");
+    state.skillPickerOptions = [];
+  }
+  function activateSkillOption(index) {
+    state.activeSkillOption = index;
+    const options = $("skillPicker").querySelectorAll('[role="option"]');
+    options.forEach((option, optionIndex) => {
+      const active = optionIndex === index;
+      option.classList.toggle("active", active);
+      option.setAttribute("aria-selected", String(active));
+    });
+    const activeOption = options[index];
+    if (activeOption) {
+      $("messageInput").setAttribute("aria-activedescendant", activeOption.id);
+      activeOption.scrollIntoView({block: "nearest"});
+    }
+  }
+  function renderSkillPicker(query) {
+    const target = $("skillPicker");
+    target.replaceChildren();
+    const normalizedQuery = query.trim().toLowerCase();
+    state.skillPickerOptions = state.skillsCatalog.filter((skill) => (
+      !state.selectedSkills.includes(skill.name)
+      && `${skill.name} ${skill.description}`.toLowerCase().includes(normalizedQuery)
+    ));
+    if (!state.skillPickerOptions.length) {
+      const empty = document.createElement("div");
+      empty.className = "skill-picker-empty";
+      empty.textContent = "No matching skills.";
+      target.appendChild(empty);
+    } else {
+      state.skillPickerOptions.forEach((skill, index) => {
+        const option = document.createElement("div");
+        option.className = "skill-option";
+        option.id = `skill-option-${skill.name.replace(/[^a-z0-9_-]/gi, "-")}`;
+        option.setAttribute("role", "option");
+        option.setAttribute("aria-selected", "false");
+        option.addEventListener("click", () => selectSkill(skill.name));
+        const name = document.createElement("code");
+        name.textContent = skill.name;
+        const description = document.createElement("span");
+        description.textContent = skill.description;
+        option.append(name, description);
+        target.appendChild(option);
+        if (index === state.activeSkillOption) {
+          option.classList.add("active");
+          option.setAttribute("aria-selected", "true");
+        }
+      });
+      activateSkillOption(Math.min(state.activeSkillOption, state.skillPickerOptions.length - 1));
+    }
+    target.classList.remove("hidden");
+    $("messageInput").setAttribute("aria-expanded", "true");
+  }
+  function updateSkillPicker() {
+    const input = $("messageInput");
+    const prefix = input.value.slice(0, input.selectionStart);
+    const match = /(?:^|\s)\/skill(?:\s+([^\s]*))?\s*$/i.exec(prefix);
+    if (!match) {
+      state.skillCommand = null;
+      state.skillPickerDismissed = false;
+      closeSkillPicker();
+      return;
+    }
+    state.skillCommand = {
+      start: match.index,
+      end: input.selectionStart,
+      query: match[1] || "",
+    };
+    if (state.skillPickerDismissed) {
+      closeSkillPicker();
+      return;
+    }
+    state.activeSkillOption = 0;
+    renderSkillPicker(state.skillCommand.query);
+  }
+  function renderSidebarSkills(names) {
+    const target = $("skills");
+    target.replaceChildren();
+    if (!names.length) {
+      const empty = document.createElement("div");
+      empty.className = "activity-empty";
+      empty.textContent = "Skills load when the task needs them.";
+      target.appendChild(empty);
+      return;
+    }
+    names.forEach((name) => {
+      const chip = document.createElement("span");
+      chip.className = "skill-chip";
+      chip.textContent = name;
+      target.appendChild(chip);
+    });
+  }
+  function selectSkill(name) {
+    const command = state.skillCommand;
+    if (!command || state.selectedSkills.includes(name)) return;
+    const input = $("messageInput");
+    const remainder = input.value.slice(0, command.start) + input.value.slice(command.end);
+    state.selectedSkills.push(name);
+    renderSelectedSkills();
+    renderSidebarSkills(state.selectedSkills);
+    input.value = remainder;
+    input.setSelectionRange(command.start, command.start);
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+    input.focus();
   }
   function setBusy(value) {
     state.busy = value;
@@ -291,7 +435,7 @@
     const label = document.createElement("div");
     label.className = "message-label";
     const name = document.createElement("span");
-    name.textContent = role === "user" ? "You" : "Orbit";
+    name.textContent = role === "user" ? "You" : "Parentheys";
     label.appendChild(name);
     const actions = document.createElement("div");
     actions.className = "message-actions";
@@ -350,7 +494,7 @@
     return content;
   }
   function retryMarkerKey(sessionId) {
-    return `orbit-paused-retry:${sessionId}`;
+    return `parentheys-paused-retry:${sessionId}`;
   }
   function isRetryableProviderError(message) {
     return /upstream provider|routed attempt|fetch failed|ENOTFOUND|ECONNRESET|ETIMEDOUT|\b(?:429|502|503|504)\b/i
@@ -457,7 +601,7 @@
       });
     }, delay);
   }
-  function handleProviderFailure(message, messageIndex, assistantIndex, retryJob) {
+  function handleProviderFailure(message, messageIndex, assistantIndex, retryJob, selectedSkills) {
     if (retryJob?.paused) {
       showResumeAction(retryJob);
       return null;
@@ -477,6 +621,7 @@
       userIndex: messageIndex,
       assistantIndex,
       attempts: 1,
+      selectedSkills: [...selectedSkills],
       timeout: null,
       isRetrying: false,
       paused: false,
@@ -668,103 +813,168 @@
     const context = await request(`/api/chats/${encodeURIComponent(sessionId)}/context`);
     if (state.sessionId === sessionId) renderContext(context);
   }
-  function addWorkflow(target, event) {
+  function formatActivityDetail(detail) {
+    if (typeof detail !== "string") {
+      try {
+        return JSON.stringify(detail, null, 2);
+      } catch {
+        return String(detail);
+      }
+    }
+    try {
+      return JSON.stringify(JSON.parse(detail), null, 2);
+    } catch {
+      return detail;
+    }
+  }
+  function addActivitySection(card, labelText, content, code = false) {
+    if (content === undefined || content === null || content === "") return;
+    const section = document.createElement("section");
+    section.className = "activity-section";
+    const label = document.createElement("div");
+    label.className = "activity-section-label";
+    label.textContent = labelText;
+    const value = document.createElement(code ? "pre" : "div");
+    value.className = code ? "activity-code" : "activity-value";
+    value.textContent = content;
+    section.append(label, value);
+    card.querySelector(".activity-body-inner").appendChild(section);
+  }
+  function activityStatusText(status) {
+    if (status === "complete") return "Completed";
+    if (status === "error") return "Failed";
+    return "In progress";
+  }
+  function updateActivityStatus(card, status) {
+    card.classList.remove("active", "complete", "error");
+    card.classList.add(status);
+    const icon = card.querySelector(".activity-status-icon");
+    icon.textContent = status === "complete" ? "✓" : status === "error" ? "!" : "◌";
+    icon.classList.toggle("step-spinner", status === "active");
+    card.querySelector(".activity-status-text").textContent = activityStatusText(status);
+    card.open = status === "active";
+  }
+  function addActivity(target, event) {
     const empty = target.querySelector(".activity-empty");
     if (empty) target.replaceChildren();
-    const row = document.createElement("div");
-    row.className = `workflow-step ${event.state || "active"}`;
-    if (event.tool) row.dataset.tool = event.tool;
-    const icon = document.createElement("span");
-    icon.className = "step-icon";
-    icon.textContent = event.state === "complete" ? "✓" : event.state === "error" ? "!" : "◌";
-    if (event.state !== "complete" && event.state !== "error") icon.classList.add("step-spinner");
-    const text = document.createElement("div");
-    const title = document.createElement("div");
-    title.className = "step-title";
-    title.textContent = event.title || "Working";
-    text.appendChild(title);
-    if (event.detail) {
-      const detail = document.createElement("div");
-      detail.className = "step-detail";
-      detail.textContent = event.detail;
-      text.appendChild(detail);
-    }
-    row.append(icon, text);
-    target.appendChild(row);
-    return row;
-  }
-  function completeWorkflowTool(target, event, selector) {
-    if (!event.tool) return null;
-    const active = Array.from(target.querySelectorAll(selector))
-      .reverse()
-      .find((row) => row.dataset.tool === event.tool && row.classList.contains("active"));
-    if (!active) return null;
-    active.classList.remove("active");
-    active.classList.add("complete");
-    const icon = active.querySelector(".step-icon, .trace-icon");
-    if (!icon) return null;
-    icon.classList.remove("step-spinner");
-    icon.textContent = "✓";
-    const title = active.querySelector(".step-title, .trace-main span:last-child");
-    if (!title) return null;
-    title.textContent = event.title || title.textContent;
-    if (event.detail) {
-      const detail = document.createElement("div");
-      detail.className = active.classList.contains("trace-item")
-        ? "trace-detail"
-        : "step-detail";
-      detail.textContent = event.detail;
-      const container = active.classList.contains("trace-item")
-        ? active
-        : active.querySelector("div");
-      container.appendChild(detail);
-    }
-    return active;
-  }
-  function addTrace(event) {
-    const target = $("activity");
-    const empty = target.querySelector(".activity-empty");
-    if (empty) target.replaceChildren();
-    const card = document.createElement("div");
-    card.className = "trace-item";
+    const kind = event.tool ? "tool" : "reasoning";
+    const status = event.state === "error"
+      ? "error"
+      : event.state === "complete" ? "complete" : "active";
+    const card = document.createElement("details");
+    card.className = `activity-card ${status}`;
+    card.dataset.activityKind = kind;
     if (event.tool) card.dataset.tool = event.tool;
-    const main = document.createElement("div");
-    main.className = "trace-main";
-    const icon = document.createElement("span");
-    icon.className = "trace-icon";
-    icon.textContent = event.state === "complete" ? "✓" : "◌";
+    card.open = status === "active";
+
+    const summary = document.createElement("summary");
+    summary.className = "activity-summary";
+    const main = document.createElement("span");
+    main.className = "activity-summary-main";
+    const kindIcon = document.createElement("span");
+    kindIcon.className = "activity-kind-icon";
+    kindIcon.textContent = kind === "tool" ? "⌘" : "✦";
+    const titleWrap = document.createElement("span");
+    titleWrap.className = "activity-title-wrap";
+    const kindLabel = document.createElement("span");
+    kindLabel.className = "activity-kind-label";
+    kindLabel.textContent = kind === "tool" ? "Tool call" : "Reasoning";
     const title = document.createElement("span");
+    title.className = "activity-title";
     title.textContent = event.title || "Working";
-    main.append(icon, title);
-    card.appendChild(main);
-    if (event.detail) {
-      const detail = document.createElement("div");
-      detail.className = "trace-detail";
-      detail.textContent = event.detail;
-      card.appendChild(detail);
+    titleWrap.append(kindLabel, title);
+    main.append(kindIcon, titleWrap);
+    if (event.tool) {
+      const toolName = document.createElement("span");
+      toolName.className = "activity-tool-name";
+      toolName.textContent = event.tool.replace(/_/g, " ");
+      main.appendChild(toolName);
     }
+    const statusBadge = document.createElement("span");
+    statusBadge.className = "activity-status";
+    const statusIcon = document.createElement("span");
+    statusIcon.className = "activity-status-icon";
+    statusIcon.textContent = status === "complete" ? "✓" : status === "error" ? "!" : "◌";
+    if (status === "active") statusIcon.classList.add("step-spinner");
+    const statusText = document.createElement("span");
+    statusText.className = "activity-status-text";
+    statusText.textContent = activityStatusText(status);
+    statusBadge.append(statusIcon, statusText);
+    summary.append(main, statusBadge);
+
+    const body = document.createElement("div");
+    body.className = "activity-body";
+    const bodyInner = document.createElement("div");
+    bodyInner.className = "activity-body-inner";
+    body.appendChild(bodyInner);
+    card.append(summary, body);
     target.appendChild(card);
+
+    if (kind === "tool") {
+      if (status === "active") {
+        addActivitySection(
+          card,
+          "Input",
+          event.detail ? formatActivityDetail(event.detail) : "No input details provided.",
+          true,
+        );
+      } else {
+        if (event.detail) addActivitySection(card, "Output", event.detail, true);
+        addActivitySection(card, "Execution result", event.title || activityStatusText(status));
+      }
+    } else if (status === "active") {
+      addActivitySection(card, "Reasoning", event.detail || event.title || "Working");
+    } else {
+      addActivitySection(card, "Execution result", event.title || activityStatusText(status));
+    }
     return card;
   }
-  function recordWorkflow(event) {
-    if (state.currentWorkflow) {
-      const completed = event.state === "complete"
-        ? completeWorkflowTool(state.currentWorkflow, event, ".workflow-step")
-        : null;
-      if (!completed) addWorkflow(state.currentWorkflow, event);
+  function completeActivity(card, event) {
+    const status = event.state === "error" ? "error" : "complete";
+    updateActivityStatus(card, status);
+    if (card.dataset.activityKind === "tool") {
+      if (event.detail) addActivitySection(card, "Output", event.detail, true);
+    } else if (event.detail) {
+      addActivitySection(card, "Reasoning", event.detail);
     }
-    const completedTrace = event.state === "complete"
-      ? completeWorkflowTool($("activity"), event, ".trace-item")
-      : null;
-    if (!completedTrace) addTrace(event);
+    addActivitySection(
+      card,
+      "Execution result",
+      event.title || activityStatusText(status),
+    );
+  }
+  function activeActivity(target, kind, tool) {
+    return Array.from(target.querySelectorAll(".activity-card.active"))
+      .reverse()
+      .find((card) => card.dataset.activityKind === kind
+        && (kind !== "tool" || card.dataset.tool === tool));
+  }
+  function recordActivity(target, event) {
+    const kind = event.tool ? "tool" : "reasoning";
+    const terminal = event.state === "complete" || event.state === "error";
+    if (terminal) {
+      const active = activeActivity(target, kind, event.tool);
+      if (active) completeActivity(active, event);
+      else addActivity(target, event);
+      return;
+    }
+    const activeReasoning = Array.from(target.querySelectorAll(
+      '.activity-card.active[data-activity-kind="reasoning"]',
+    ));
+    activeReasoning.forEach((card) => completeActivity(card, {
+      state: "complete",
+      title: `Continued to ${event.title || "the next step"}`,
+    }));
+    addActivity(target, event);
+  }
+  function recordWorkflow(event) {
+    if (state.currentWorkflow) recordActivity(state.currentWorkflow, event);
+    recordActivity($("activity"), event);
     if (event.skill) {
-      const skills = $("skills");
-      const empty = skills.querySelector(".activity-empty");
-      if (empty) skills.replaceChildren();
-      const chip = document.createElement("span");
-      chip.className = "skill-chip";
-      chip.textContent = event.skill;
-      skills.appendChild(chip);
+      const names = Array.from($("skills").querySelectorAll(".skill-chip"))
+        .map((chip) => chip.textContent);
+      if (!names.includes(event.skill)) names.push(event.skill);
+      renderSidebarSkills(names);
     }
     if (
       event.state === "error"
@@ -808,11 +1018,11 @@
     card.className = "approval-card";
     card.dataset.approvalId = approval.id;
     const heading = document.createElement("strong");
-    heading.textContent = `Orbit wants to ${approval.tool.replace(/_/g, " ")}`;
+    heading.textContent = `Parentheys wants to ${approval.tool.replace(/_/g, " ")}`;
     const note = document.createElement("p");
     note.textContent = [
       approval.description,
-      "Approval applies once; it does not elevate Windows access or override Orbit's path and network restrictions.",
+      "Approval applies once; it does not elevate Windows access or override Parentheys's path and network restrictions.",
     ].filter(Boolean).join(" ");
     const details = document.createElement("pre");
     details.className = "approval-details";
@@ -893,7 +1103,7 @@
       1000,
     );
     $("activity").replaceChildren();
-    $("skills").innerHTML = '<div class="activity-empty">Skills load when the task needs them.</div>';
+    renderSidebarSkills([]);
   }
   async function loadModels(selected) {
     state.contextWindows = {};
@@ -1104,7 +1314,7 @@
     target.replaceChildren();
     $("memoryCount").textContent = memories.length ? String(memories.length) : "";
     if (!memories.length) {
-      target.innerHTML = '<div class="activity-empty">Ask Orbit to remember something useful.</div>';
+      target.innerHTML = '<div class="activity-empty">Ask Parentheys to remember something useful.</div>';
       return;
     }
     for (const memory of memories) {
@@ -1206,6 +1416,18 @@
       toast("Pause the retry before sending another message.");
       return;
     }
+    const selectedSkills = options.retryJob?.selectedSkills
+      || options.selectedSkills
+      || [];
+    if (options.fromComposer) {
+      $("messageInput").value = "";
+      $("messageInput").style.height = "auto";
+      state.selectedSkills = [];
+      state.skillCommand = null;
+      state.skillPickerDismissed = false;
+      renderSelectedSkills();
+      closeSkillPicker();
+    }
     if (!options.retryJob) discardPausedRetryBeforeNewMessage();
     clearError();
     const message = text.trim();
@@ -1265,6 +1487,7 @@
       const body = {
         session_id: messageSessionId,
         message,
+        selected_skills: selectedSkills,
         model: $("modelSelect").value || state.model,
         attachments: retainedAttachments,
       };
@@ -1321,6 +1544,7 @@
               messageIndex,
               assistantIndex,
               options.retryJob,
+              selectedSkills,
             );
           }
         }
@@ -1334,6 +1558,7 @@
         messageIndex,
         assistantIndex,
         options.retryJob,
+        selectedSkills,
       );
     } finally {
       if (options.retryJob) options.retryJob.attemptInProgress = false;
@@ -1423,10 +1648,10 @@
   function setProfileMode(mode, profile = null) {
     state.profileMode = mode;
     const creating = mode === "create";
-    $("profileTitle").textContent = creating ? "Welcome to Orbit" : "Your profile";
+    $("profileTitle").textContent = creating ? "Welcome to Parentheys" : "Your profile";
     $("profileDescription").textContent = creating
-      ? "Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database."
-      : "Update the profile Orbit uses for personalization and local memory.";
+      ? "Create a local profile to personalize Parentheys. Your profile stays in this dashboard's local database."
+      : "Update the profile Parentheys uses for personalization and local memory.";
     $("loginForm").classList.add("hidden");
     $("profileForm").classList.remove("hidden");
     $("createPasswordField").classList.toggle("hidden", !creating);
@@ -1464,10 +1689,10 @@
     state.authenticated = false;
     $("profileButton").classList.add("hidden");
     $("app").setAttribute("aria-hidden", "true");
-    $("profileTitle").textContent = profileExists ? "Welcome back" : "Welcome to Orbit";
+    $("profileTitle").textContent = profileExists ? "Welcome back" : "Welcome to Parentheys";
     $("profileDescription").textContent = profileExists
-      ? "Enter your local password to unlock your Orbit dashboard."
-      : "Create a local profile to personalize Orbit. Your profile stays in this dashboard's local database.";
+      ? "Enter your local password to unlock your Parentheys dashboard."
+      : "Create a local profile to personalize Parentheys. Your profile stays in this dashboard's local database.";
     $("profileForm").classList.add("hidden");
     $("loginForm").classList.toggle("hidden", !profileExists);
     $("logoutButton").classList.add("hidden");
@@ -1499,7 +1724,7 @@
       await loadModels(provider.model);
       await loadContext();
     }
-    await Promise.all([loadChats(), loadMemories()]);
+    await Promise.all([loadChats(), loadMemories(), loadSkills()]);
   }
   async function refreshAuthentication() {
     const provider = await request("/api/status");
@@ -1604,12 +1829,52 @@
   $("composer").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = $("messageInput");
-    const value = input.value;
-    input.value = "";
-    input.style.height = "auto";
-    sendMessage(value);
+    if (state.skillCommand) {
+      input.focus();
+      return;
+    }
+    sendMessage(input.value, {
+      fromComposer: true,
+      selectedSkills: state.selectedSkills.slice(),
+    });
   });
   $("messageInput").addEventListener("keydown", (event) => {
+    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      updateSkillPicker();
+    }
+    if (state.skillCommand && !event.shiftKey && event.key === "Enter") {
+      event.preventDefault();
+      if (!$("skillPicker").classList.contains("hidden")) {
+        const skill = state.skillPickerOptions[state.activeSkillOption];
+        if (skill) selectSkill(skill.name);
+      }
+      return;
+    }
+    if (state.skillCommand && event.key === "Escape") {
+      event.preventDefault();
+      state.skillPickerDismissed = true;
+      closeSkillPicker();
+      return;
+    }
+    if (!$("skillPicker").classList.contains("hidden") && event.key === "ArrowDown") {
+      event.preventDefault();
+      if (state.skillPickerOptions.length) {
+        activateSkillOption(
+          (state.activeSkillOption + 1) % state.skillPickerOptions.length,
+        );
+      }
+      return;
+    }
+    if (!$("skillPicker").classList.contains("hidden") && event.key === "ArrowUp") {
+      event.preventDefault();
+      if (state.skillPickerOptions.length) {
+        activateSkillOption(
+          (state.activeSkillOption - 1 + state.skillPickerOptions.length)
+            % state.skillPickerOptions.length,
+        );
+      }
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       $("composer").requestSubmit();
@@ -1618,8 +1883,33 @@
   $("messageInput").addEventListener("input", (event) => {
     event.target.style.height = "auto";
     event.target.style.height = `${Math.min(event.target.scrollHeight, 180)}px`;
+    state.skillPickerDismissed = false;
+    updateSkillPicker();
   });
+  $("messageInput").addEventListener("click", updateSkillPicker);
   $("attachButton").addEventListener("click", () => $("fileInput").click());
+  const composer = $("composer");
+  let dragDepth = 0;
+  composer.addEventListener("dragenter", (event) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    dragDepth += 1;
+    composer.classList.add("drag-over");
+  });
+  composer.addEventListener("dragover", (event) => {
+    if (Array.from(event.dataTransfer.types).includes("Files")) event.preventDefault();
+  });
+  composer.addEventListener("dragleave", (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) composer.classList.remove("drag-over");
+  });
+  composer.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    composer.classList.remove("drag-over");
+    readFiles(Array.from(event.dataTransfer.files));
+  });
   $("stopButton").addEventListener("click", stopActiveRun);
   $("fileInput").addEventListener("change", (event) => {
     const files = Array.from(event.target.files);
@@ -1642,14 +1932,14 @@
   const app = document.querySelector(".app");
   const sidebarResizer = $("sidebarResizer");
   const drawerResizer = $("drawerResizer");
-  const sidebarWidth = Math.max(200, Math.min(420, Number(localStorage.getItem("orbit-sidebar-width")) || 252));
-  const drawerWidth = Math.max(220, Math.min(460, Number(localStorage.getItem("orbit-drawer-width")) || 296));
+  const sidebarWidth = Math.max(200, Math.min(420, Number(localStorage.getItem("parentheys-sidebar-width")) || 252));
+  const drawerWidth = Math.max(220, Math.min(460, Number(localStorage.getItem("parentheys-drawer-width")) || 296));
   app.style.setProperty("--sidebar-width", `${sidebarWidth}px`);
   app.style.setProperty("--drawer-width", `${drawerWidth}px`);
   function resizePanel(handle, side) {
     let startX = 0;
     let startWidth = 0;
-    const widthKey = side === "left" ? "orbit-sidebar-width" : "orbit-drawer-width";
+    const widthKey = side === "left" ? "parentheys-sidebar-width" : "parentheys-drawer-width";
     const minimum = side === "left" ? 200 : 220;
     const maximum = side === "left" ? 420 : 460;
     const property = side === "left" ? "--sidebar-width" : "--drawer-width";
@@ -1701,7 +1991,7 @@
   $("themeToggle").addEventListener("click", () => {
     const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
     applyTheme(theme);
-    localStorage.setItem("orbit-theme", theme);
+    localStorage.setItem("parentheys-theme", theme);
   });
   applyTheme(document.documentElement.dataset.theme);
   $("drawerToggle").addEventListener("click", () => {

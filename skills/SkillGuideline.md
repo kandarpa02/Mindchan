@@ -1,6 +1,6 @@
 ---
 name: skill_template
-description: "TEMPLATE — do not load. Copy this file, rename, fill in the placeholders, and delete this line. Skeleton for new ORBIT skills with the loader-compatible frontmatter shape, standard section order, and inline guidance."
+description: "TEMPLATE — do not load. Copy this file, rename, fill in the placeholders, and delete this line. Skeleton for new Parentheys skills with the loader-compatible frontmatter shape, standard section order, and inline guidance."
 ---
 
 <!--
@@ -57,7 +57,7 @@ HOW TO USE THIS TEMPLATE  (delete this whole block before saving)
 
 ## 3. {{Domain-specific environment rules}}
 
-{{If this skill has hard environmental constraints like the programming skill's ORBIT workspace rules, put them here as section 3 so they override everything downstream. If not, delete this section and renumber.}}
+{{If this skill has hard environmental constraints like the programming skill's Parentheys workspace rules, put them here as section 3 so they override everything downstream. If not, delete this section and renumber.}}
 
 - {{Constraint with concrete path/tool name}}
 - {{Constraint with concrete path/tool name}}
@@ -82,7 +82,7 @@ HOW TO USE THIS TEMPLATE  (delete this whole block before saving)
 
 ## 5. Tool use
 
-{{Which ORBIT tools to use, how to use them, what NOT to use. Only list the non-obvious. The agent already knows basic tool vocabulary.}}
+{{Which Parentheys tools to use, how to use them, what NOT to use. Only list the non-obvious. The agent already knows basic tool vocabulary.}}
 
 - Use `{{tool_name}}` for {{specific purpose}}.
 - Never use `{{tool_name}}` for {{specific anti-pattern}}.

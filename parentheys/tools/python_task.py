@@ -118,13 +118,13 @@ async def run_python_task(args: PythonTaskArgs) -> str:
         if not is_inside(task_workspace, WORKSPACE.resolve()):
             return (
                 "Python task was not started: its workspace must remain "
-                "inside the ORBIT workspace."
+                "inside the Parentheys workspace."
             )
     except OSError as exc:
         return f"Could not prepare the Python task workspace: {exc}"
 
     try:
-        with tempfile.TemporaryDirectory(prefix="orbit-python-task-") as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="parentheys-python-task-") as temp_dir:
             venv_path = Path(temp_dir) / "venv"
             environment = _task_environment(temp_dir, venv_path)
 

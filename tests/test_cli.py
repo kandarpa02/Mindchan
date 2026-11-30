@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,14 +7,70 @@ from unittest.mock import patch
 
 from typer.testing import CliRunner
 
-from orbit_agent.agents.storage import SQLiteStore
-from orbit_agent.cli import app
-from orbit_agent.mcp import MCPManager
+from parentheys.agents.storage import SQLiteStore
+from parentheys.cli import (
+    _dashboard_loop_factory,
+    _handle_expected_windows_disconnect,
+    app,
+)
+from parentheys.mcp import MCPManager
 
 
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.runner = CliRunner()
+
+    def test_expected_windows_disconnect_is_ignored(self):
+        loop = unittest.mock.Mock()
+        loop._proactor = object()
+        error = ConnectionResetError(10054, "connection reset")
+        error.winerror = 10054
+        context = {
+            "message": "Fatal error on transport: socket shutdown failed",
+            "exception": error,
+            "protocol": object(),
+            "transport": object(),
+        }
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_not_called()
+
+    def test_expected_windows_disconnect_is_not_ignored_on_other_loops(self):
+        loop = unittest.mock.Mock()
+        loop._proactor = None
+        error = ConnectionResetError(10054, "connection reset")
+        error.winerror = 10054
+        context = {
+            "message": "Fatal error on transport",
+            "exception": error,
+            "protocol": object(),
+            "transport": object(),
+        }
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_called_once_with(context)
+
+    def test_unrelated_loop_errors_are_reported(self):
+        loop = unittest.mock.Mock()
+        context = {"message": "Task exception was never retrieved"}
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_called_once_with(context)
+
+    def test_dashboard_loop_factory_preserves_uvicorn_loop_policy(self):
+        loop = _dashboard_loop_factory()
+
+        try:
+            self.assertIs(
+                loop.get_exception_handler(), _handle_expected_windows_disconnect
+            )
+            if sys.platform == "win32":
+                self.assertEqual(type(loop).__name__, "ProactorEventLoop")
+        finally:
+            loop.close()
 
     def test_help_lists_reset_and_dashboard_commands(self):
         result = self.runner.invoke(app, ["--help"])
@@ -36,7 +93,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"ORBIT_MCP_CONFIG_DIR": str(config_dir)},
+                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp", str(source)])
 
@@ -66,7 +123,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"ORBIT_MCP_CONFIG_DIR": str(config_dir)},
+                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp-list", str(source)])
 
@@ -94,7 +151,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"ORBIT_MCP_CONFIG_DIR": str(config_dir)},
+                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp-list", str(source)])
 
@@ -109,7 +166,7 @@ class CliTests(unittest.TestCase):
             store.set_provider("https://example.test/v1", "model")
             store.close()
 
-            with patch("orbit_agent.cli.DATABASE_PATH", database):
+            with patch("parentheys.cli.DATABASE_PATH", database):
                 result = self.runner.invoke(app, ["--reset"], input="n\n")
 
             self.assertEqual(result.exit_code, 0, result.output)
@@ -132,11 +189,11 @@ class CliTests(unittest.TestCase):
             wal.write_text("stale wal", encoding="utf-8")
             shm.write_text("stale shm", encoding="utf-8")
 
-            with patch("orbit_agent.cli.DATABASE_PATH", database):
+            with patch("parentheys.cli.DATABASE_PATH", database):
                 result = self.runner.invoke(app, ["--reset"], input="y\n")
 
             self.assertEqual(result.exit_code, 0, result.output)
-            self.assertIn("Created a fresh Orbit database", result.output)
+            self.assertIn("Created a fresh Parentheys database", result.output)
             self.assertTrue(database.exists())
             self.assertFalse(wal.exists())
             self.assertFalse(shm.exists())

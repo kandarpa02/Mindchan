@@ -14,9 +14,37 @@ from .dashboard import DATABASE_PATH, create_app
 from .agents.storage import SQLiteStore
 from .mcp import MCPManager, MCPServerConfig
 
-app = typer.Typer(no_args_is_help=True, help="Orbit assistant commands.")
+app = typer.Typer(no_args_is_help=True, help="Parentheys assistant commands.")
 
 
+def _handle_expected_windows_disconnect(loop, context: dict) -> None:
+    """Ignore the Proactor shutdown race after a peer forcibly closes a socket."""
+    exception = context.get("exception")
+    message = context.get("message", "")
+    is_windows = getattr(loop, "_proactor", None) is not None
+    if (
+        is_windows
+        and isinstance(exception, ConnectionResetError)
+        and getattr(exception, "winerror", None) == 10054
+        and "Fatal error on transport" in message
+        and context.get("protocol") is not None
+        and context.get("transport") is not None
+    ):
+        return
+
+    loop.default_exception_handler(context)
+
+
+def _dashboard_loop_factory():
+    """Zero-argument loop factory called directly by asyncio.Runner via Uvicorn."""
+    from uvicorn.loops.asyncio import asyncio_loop_factory
+
+    loop = asyncio_loop_factory(use_subprocess=False)()
+    loop.set_exception_handler(_handle_expected_windows_disconnect)
+    return loop
+
+
+# Uvicorn resolves this configured factory by import path.
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
@@ -26,7 +54,7 @@ def main(
         help="Delete the dashboard database and create a fresh one.",
     ),
 ):
-    """Manage Orbit assistant commands."""
+    """Manage Parentheys assistant commands."""
     if not reset:
         if ctx.invoked_subcommand is None:
             typer.echo(ctx.get_help())
@@ -34,7 +62,7 @@ def main(
 
     database_path = DATABASE_PATH.expanduser().resolve()
     if not typer.confirm(
-        f"Delete the dashboard database at {database_path} and create a fresh one? Close Orbit first.",
+        f"Delete the dashboard database at {database_path} and create a fresh one? Close Parentheys first.",
         default=False,
     ):
         typer.echo("Reset cancelled.")
@@ -53,7 +81,7 @@ def main(
 
     store = SQLiteStore(database_path)
     store.close()
-    typer.echo(f"Created a fresh Orbit database at {database_path}.")
+    typer.echo(f"Created a fresh Parentheys database at {database_path}.")
 
 
 @app.command()
@@ -61,12 +89,18 @@ def dashboard(
     port: int = typer.Option(3940, help="Dashboard port."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the dashboard in your browser."),
 ):
-    """Start the local Orbit chat dashboard."""
+    """Start the local Parentheys chat dashboard."""
     url = f"http://127.0.0.1:{port}"
-    typer.echo(f"Orbit dashboard: {url}")
+    typer.echo(f"Parentheys dashboard: {url}")
     server = uvicorn.Server(
-        uvicorn.Config(create_app(), host="127.0.0.1", port=port)
+        uvicorn.Config(
+            create_app(),
+            host="127.0.0.1",
+            port=port,
+            loop="parentheys.cli:_dashboard_loop_factory",
+        )
     )
+
     if open_browser:
         def open_when_ready():
             while not server.started and not server.should_exit:
@@ -111,7 +145,7 @@ def _read_mcp_configs(config_path: Path, multiple: bool) -> list[MCPServerConfig
 def _mcp_config_filename(name: str) -> str:
     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "server"
     suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
-    return f"orbit-mcp-{safe_name[:64]}-{suffix}.json"
+    return f"parentheys-mcp-{safe_name[:64]}-{suffix}.json"
 
 
 def _install_mcp_configs(configs: list[MCPServerConfig]) -> list[Path]:
@@ -181,7 +215,7 @@ def mcp(
     config = _read_mcp_configs(config_file, multiple=False)[0]
     destination = _install_mcp_configs([config])[0]
     typer.echo(f"Added MCP server '{config.name}' to {destination}.")
-    typer.echo("Restart the Orbit dashboard to connect to it.")
+    typer.echo("Restart the Parentheys dashboard to connect to it.")
 
 
 @app.command("mcp-list")
@@ -201,4 +235,4 @@ def mcp_list(
     typer.echo(f"Added {len(destinations)} MCP server configs:")
     for config in configs:
         typer.echo(f"  {config.name}")
-    typer.echo("Restart the Orbit dashboard to connect to them.")
+    typer.echo("Restart the Parentheys dashboard to connect to them.")

@@ -12,9 +12,9 @@ from agents import FunctionTool, OpenAIChatCompletionsModel
 from agents.tool_context import ToolContext
 from mcp.types import CallToolResult, Tool
 
-from orbit_agent.agents.workflow import OrbitClient
-from orbit_agent.mcp import MCPManager, MCPServerConfig, MCPServerConnection
-from orbit_agent.tools.approval import (
+from parentheys.agents.workflow import ParentheysClient
+from parentheys.mcp import MCPManager, MCPServerConfig, MCPServerConnection
+from parentheys.tools.approval import (
     use_tool_approval_handler,
     use_tool_permission_mode,
 )
@@ -29,12 +29,12 @@ class MCPConfigTests(unittest.TestCase):
                     {
                         "command": "node",
                         "args": ["server.js"],
-                        "env": {"TOKEN": "${ORBIT_TEST_MCP_TOKEN}"},
+                        "env": {"TOKEN": "${PARENTHEYS_TEST_MCP_TOKEN}"},
                     }
                 ),
                 encoding="utf-8",
             )
-            with patch.dict("os.environ", {"ORBIT_TEST_MCP_TOKEN": "secret-value"}):
+            with patch.dict("os.environ", {"PARENTHEYS_TEST_MCP_TOKEN": "secret-value"}):
                 config = MCPServerConfig.from_file(config_path)
                 params = config.to_stdio_params()
 
@@ -45,11 +45,11 @@ class MCPConfigTests(unittest.TestCase):
         config = MCPServerConfig(
             name="test",
             command="node",
-            env={"TOKEN": "${ORBIT_MISSING_MCP_TOKEN}"},
+            env={"TOKEN": "${PARENTHEYS_MISSING_MCP_TOKEN}"},
         )
 
         with patch.dict("os.environ", {}, clear=True):
-            with self.assertRaisesRegex(ValueError, "ORBIT_MISSING_MCP_TOKEN"):
+            with self.assertRaisesRegex(ValueError, "PARENTHEYS_MISSING_MCP_TOKEN"):
                 config.to_stdio_params()
 
     def test_config_rejects_nonpositive_tool_timeout(self):
@@ -200,8 +200,8 @@ class MCPConnectionTests(unittest.IsolatedAsyncioTestCase):
             MCPServerConfig(name="test", command="node")
         )
         with (
-            patch("orbit_agent.mcp.bridge.stdio_client", side_effect=fake_stdio),
-            patch("orbit_agent.mcp.bridge.ClientSession", return_value=session),
+            patch("parentheys.mcp.bridge.stdio_client", side_effect=fake_stdio),
+            patch("parentheys.mcp.bridge.ClientSession", return_value=session),
         ):
             await connection.connect()
             self.assertIs(connection.session, session)
@@ -226,7 +226,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
             )
             (config_dir / "broken.json").write_text("{", encoding="utf-8")
 
-            with self.assertLogs("orbit_agent.mcp.manager", level=logging.ERROR):
+            with self.assertLogs("parentheys.mcp.manager", level=logging.ERROR):
                 configs = MCPManager(config_dir).load_configs()
 
         self.assertEqual([config.name for config in configs], ["enabled"])
@@ -257,8 +257,8 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
 
             manager = MCPManager(config_dir)
             with (
-                patch("orbit_agent.mcp.manager.MCPServerConnection", FakeConnection),
-                self.assertLogs("orbit_agent.mcp.manager", level=logging.ERROR),
+                patch("parentheys.mcp.manager.MCPServerConnection", FakeConnection),
+                self.assertLogs("parentheys.mcp.manager", level=logging.ERROR),
             ):
                 tools = await manager.start_all()
 
@@ -271,12 +271,12 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
             await manager.stop_all()
 
     async def test_dashboard_lifespan_starts_and_stops_mcp_manager(self):
-        from orbit_agent.dashboard import create_app
+        from parentheys.dashboard import create_app
 
         manager = AsyncMock()
         manager.start_all.return_value = []
         with tempfile.TemporaryDirectory() as directory:
-            with patch("orbit_agent.dashboard.MCPManager", return_value=manager):
+            with patch("parentheys.dashboard.MCPManager", return_value=manager):
                 app = create_app(database_path=Path(directory) / "dashboard.sqlite3")
                 async with app.router.lifespan_context(app):
                     manager.start_all.assert_awaited_once()
@@ -284,7 +284,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
 
         manager.stop_all.assert_awaited_once()
 
-    def test_orbit_agent_includes_connected_mcp_tools(self):
+    def test_parentheys_includes_connected_mcp_tools(self):
         async def invoke(_context, _arguments):
             return "connected"
 
@@ -296,7 +296,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
             strict_json_schema=False,
         )
         manager = SimpleNamespace(get_tools=lambda: [mcp_tool])
-        client = OrbitClient(
+        client = ParentheysClient(
             base_url="https://example.test/v1",
             api_key="test-key",
             mcp_manager=manager,

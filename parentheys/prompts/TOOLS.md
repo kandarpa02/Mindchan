@@ -1,6 +1,6 @@
 ## Purpose
 
-Tools extend ORBIT's capabilities beyond language generation.
+Tools extend Parentheys's capabilities beyond language generation.
 
 They provide mechanisms for interacting with external systems, retrieving information, manipulating data, and executing operations.
 
@@ -40,12 +40,12 @@ Prefer the simplest reliable tool.
 For tasks that require code or external packages and are not covered by a
 dedicated tool, use `run_python_task` to execute a focused Python script in a
 temporary virtual environment. Install needed packages inside the script; they
-are temporary to that run. The script runs on the host with the ORBIT process's
+are temporary to that run. The script runs on the host with the Parentheys process's
 filesystem permissions and network access; a virtual environment is not an OS
 sandbox. Its current working directory is the persistent `python_tasks`
 directory, so use filenames relative to that directory inside the script (for
 example, `download.jpg`, not `python_tasks/download.jpg`). File tools such as
-`read_file` and `list_directory` resolve relative paths from the main ORBIT
+`read_file` and `list_directory` resolve relative paths from the main Parentheys
 workspace; use `python_tasks/download.jpg` with those tools.
 
 For audio/video downloads, load the `media-download` skill. In particular,
@@ -68,9 +68,9 @@ outside it are rejected.
 
 For a user-requested directory-tree deletion, call `delete_directory` once on
 the exact target directory. It recursively removes that directory's contents
-and cannot remove the ORBIT workspace root. Do not delete the tree's files one
+and cannot remove the Parentheys workspace root. Do not delete the tree's files one
 by one or fall back to shell commands. Resolve "it" to the single file or
-directory ORBIT most recently created when that is clear; ask which target only
+directory Parentheys most recently created when that is clear; ask which target only
 when multiple targets are plausible. If Windows reports access denied,
 `delete_directory` already retries read-only files; if a file is still locked,
 report that and ask the user to close the program using it. Never retry

@@ -19,14 +19,14 @@ from agents import FunctionTool
 # ============================================================
 
 WORKSPACE = Path(
-    os.getenv("ORBIT_WORKSPACE", ".cache/orbit/workspace")
+    os.getenv("PARENTHEYS_WORKSPACE", ".cache/parentheys/workspace")
 ).expanduser().resolve()
 
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 
 READ_ONLY_ROOTS = tuple(
     Path(raw_path).expanduser().resolve()
-    for raw_path in os.getenv("ORBIT_READONLY_PATHS", "").split(os.pathsep)
+    for raw_path in os.getenv("PARENTHEYS_READONLY_PATHS", "").split(os.pathsep)
     if raw_path.strip()
 )
 
@@ -200,7 +200,7 @@ def resolve_path(path: str, operation: Literal["read", "write"]) -> Path:
     if not any(is_inside(resolved, root) for root in allowed_roots):
         if operation == "write":
             raise PermissionError(
-                "Write access denied. ORBIT can only modify files inside "
+                "Write access denied. Parentheys can only modify files inside "
                 f"its workspace: {WORKSPACE}"
             )
         raise PermissionError(
@@ -367,7 +367,7 @@ async def delete_directory(args: DeleteDirectoryArgs) -> str:
 
     path = resolve_path(args.path, operation="write")
     if path == WORKSPACE.resolve():
-        return "Refusing to delete the ORBIT workspace root."
+        return "Refusing to delete the Parentheys workspace root."
 
     if not candidate.exists():
         return f"Directory not found: {args.path}"
@@ -562,7 +562,7 @@ async def execute_command(args: ExecuteCommandArgs) -> str:
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"Executable '{args.command[0]}' was not found on this host. "
-            "Use an installed command, or use the dedicated ORBIT filesystem "
+            "Use an installed command, or use the dedicated Parentheys filesystem "
             "tools for workspace changes."
         ) from exc
 

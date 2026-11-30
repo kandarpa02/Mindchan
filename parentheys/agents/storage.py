@@ -94,7 +94,7 @@ class SQLiteStore(StorageProvider):
             )
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS orbit_memories (
+                CREATE TABLE IF NOT EXISTS parentheys_memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL,
                     content TEXT NOT NULL,
@@ -175,7 +175,7 @@ class SQLiteStore(StorageProvider):
                 """
             )
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS orbit_memories_user ON orbit_memories(user_id)"
+                "CREATE INDEX IF NOT EXISTS parentheys_memories_user ON parentheys_memories(user_id)"
             )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS dashboard_messages_session ON dashboard_messages(session_id, id)"
@@ -342,18 +342,18 @@ class SQLiteStore(StorageProvider):
                 raise ValueError("A dashboard profile already exists.")
             if old is not None and old["profile_memory_id"] is not None:
                 connection.execute(
-                    "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
+                    "DELETE FROM parentheys_memories WHERE id = ? AND user_id = ?",
                     (old["profile_memory_id"], "dashboard-profile"),
                 )
             connection.execute(
                 """
-                INSERT OR IGNORE INTO orbit_memories (user_id, content, created_at)
+                INSERT OR IGNORE INTO parentheys_memories (user_id, content, created_at)
                 VALUES (?, ?, ?)
                 """,
                 ("dashboard-profile", memory, datetime.now(timezone.utc).isoformat()),
             )
             memory_row = connection.execute(
-                "SELECT id FROM orbit_memories WHERE user_id = ? AND content = ?",
+                "SELECT id FROM parentheys_memories WHERE user_id = ? AND content = ?",
                 ("dashboard-profile", memory),
             ).fetchone()
             connection.execute(
@@ -678,14 +678,14 @@ class SQLiteStore(StorageProvider):
         with self._connection() as connection:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO orbit_memories (user_id, content, created_at)
+                INSERT OR IGNORE INTO parentheys_memories (user_id, content, created_at)
                 VALUES (?, ?, ?)
                 """,
                 (user_id, content, created_at),
             )
             row = connection.execute(
                 """
-                SELECT id, content, created_at FROM orbit_memories
+                SELECT id, content, created_at FROM parentheys_memories
                 WHERE user_id = ? AND content = ?
                 """,
                 (user_id, content),
@@ -697,14 +697,14 @@ class SQLiteStore(StorageProvider):
             if user_id == "dashboard":
                 cursor = connection.execute(
                     """
-                    DELETE FROM orbit_memories
+                    DELETE FROM parentheys_memories
                     WHERE id = ? AND user_id IN (?, ?)
                     """,
                     (memory_id, user_id, "dashboard-profile"),
                 )
             else:
                 cursor = connection.execute(
-                    "DELETE FROM orbit_memories WHERE id = ? AND user_id = ?",
+                    "DELETE FROM parentheys_memories WHERE id = ? AND user_id = ?",
                     (memory_id, user_id),
                 )
         return cursor.rowcount > 0
@@ -729,7 +729,7 @@ class SQLiteStore(StorageProvider):
                 clauses = " OR ".join("lower(content) LIKE ?" for _ in terms)
                 rows = connection.execute(
                     f"""
-                    SELECT id, content, created_at FROM orbit_memories
+                    SELECT id, content, created_at FROM parentheys_memories
                     WHERE user_id IN ({user_filter}) AND ({clauses})
                     ORDER BY created_at DESC
                     LIMIT 100
@@ -747,7 +747,7 @@ class SQLiteStore(StorageProvider):
 
             rows = connection.execute(
                 f"""
-                SELECT id, content, created_at FROM orbit_memories
+                SELECT id, content, created_at FROM parentheys_memories
                 WHERE user_id IN ({user_filter})
                 ORDER BY created_at DESC LIMIT ?
                 """,
