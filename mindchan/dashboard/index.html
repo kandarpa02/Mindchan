@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Mindchan</title>
+  <link rel="icon" type="image/png" href="/static/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Instrument+Sans:wdth,wght@75..100,400;75..100,500;75..100,600&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <script>
+    document.documentElement.dataset.theme =
+      localStorage.getItem("mindchan-theme") === "dark" ? "dark" : "light";
+  </script>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="/" aria-label="Mindchan home"><span>Mindchan</span></a>
+      <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
+      <div class="side-label">Conversations</div>
+      <nav class="chat-list" id="chatList"></nav>
+    </aside>
+    <div class="resize-handle" id="sidebarResizer" role="separator" aria-label="Resize conversation sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="420" tabindex="0"></div>
+    <main class="center">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="top-mode-switch">
+            <button class="mode-button active" id="normalModeBtn" title="Normal Mode" aria-label="Normal Mode">💬</button>
+            <button class="mode-button" id="codeModeBtn" title="Code Mode" aria-label="Code Mode">&lt;/&gt;</button>
+            <span class="code-dir-display hidden" id="codeDirDisplay" title="Current code directory"></span>
+          </div>
+          <div class="top-title" id="chatTitle">New chat</div>
+        </div>
+        <div class="top-actions">
+          <select class="model-select" id="modelSelect" aria-label="Model"></select>
+          <button class="icon-button" id="themeToggle" title="Switch to light mode" aria-label="Switch to light mode">☼</button>
+          <button class="icon-button" id="drawerToggle" title="Toggle activity drawer" aria-label="Toggle activity drawer">☷</button>
+          <button class="icon-button" id="profileButton" title="Profile" aria-label="Profile">●</button>
+          <button class="icon-button" id="settingsButton" title="LLM connection settings" aria-label="LLM connection settings">⚙</button>
+        </div>
+      </header>
+      <section class="messages" id="messages" aria-live="polite">
+        <div class="welcome" id="welcome">
+          <h1 id="welcomeTitle"></h1>
+          <p>Think something through, explore a question, or pick up where you left off.</p>
+          <div class="suggestions" id="suggestions"></div>
+        </div>
+      </section>
+      <div id="errorBox" class="error hidden" role="alert"></div>
+      <div class="composer-wrap">
+        <form class="composer" id="composer">
+          <div class="attachment-list hidden" id="attachmentList"></div>
+          <div class="selected-skills hidden" id="selectedSkills" role="list" aria-label="Selected skills"></div>
+          <div class="skill-picker hidden" id="skillPicker" role="listbox" aria-label="Available skills"></div>
+          <textarea id="messageInput" rows="1" placeholder="Message Mindchan…" aria-label="Message Mindchan" aria-controls="skillPicker" aria-expanded="false" aria-autocomplete="list"></textarea>
+          <div class="composer-bottom">
+            <div class="composer-tools">
+              <button type="button" class="attach-button" id="attachButton" title="Attach files" aria-label="Attach files">＋</button>
+              <input id="fileInput" type="file" multiple hidden accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml,.log,.toml,.ini,.png,.jpg,.jpeg,.gif,.webp">
+              <span class="composer-hint">Attach text or images · /skill for skills · Enter to send</span>
+            </div>
+            <div class="composer-actions">
+              <button class="stop-button hidden" id="stopButton" type="button" aria-label="Stop current response">■ Stop</button>
+              <button class="send-button" id="sendButton" aria-label="Send message">↑</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </main>
+    <div class="resize-handle" id="drawerResizer" role="separator" aria-label="Resize activity sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" tabindex="0"></div>
+    <aside class="drawer" id="drawer">
+      <div class="drawer-head">
+        <div><h2>Workflow</h2></div>
+        <div class="live" id="liveState"><span class="live-dot"></span><span id="liveText">Ready</span></div>
+      </div>
+      <div class="section-label">Context window</div>
+      <div class="context-widget" id="contextWidget" title="Token counts are estimates based on roughly four characters per token. Context-window limits are shown only when the provider exposes them.">
+        <div class="context-summary" id="contextUsage">Estimated context —</div>
+        <div class="context-meter-row">
+          <div class="context-bar" id="contextBar" role="img" aria-label="Context estimates unavailable"></div>
+          <div class="context-legend" id="contextLegend"></div>
+        </div>
+      </div>
+      <div class="section-label">This turn</div>
+      <div class="activity" id="activity"><div class="activity-empty">The agent's steps will appear here as it works.</div></div>
+      <div class="section-label">Skills</div>
+      <div class="skills" id="skills"><div class="activity-empty">Skills load when the task needs them.</div></div>
+      <div class="section-label memories-label">Saved memories <span id="memoryCount"></span></div>
+      <div class="memory-list" id="memories"><div class="activity-empty">Ask Mindchan to remember something useful.</div></div>
+    </aside>
+  </div>
+
+  <div class="setup hidden" id="setup">
+    <form class="setup-card" id="setupForm">
+      <button type="button" class="setup-close icon-button hidden" id="closeSetup" aria-label="Close settings">×</button>
+      <div class="setup-title"><h1>Connect your model</h1></div>
+      <p>Use an OpenAI-compatible provider. Your API key is kept in your operating system's credential store.</p>
+      <div class="field"><label for="baseUrl">Provider URL</label><input id="baseUrl" value="https://api.openai.com/v1" placeholder="https://api.example.com/v1" required></div>
+      <div class="field"><label for="apiKey">API key <span class="field-optional" id="keyOptional"></span></label><input id="apiKey" type="password" autocomplete="new-password" placeholder="Stored securely by your OS"></div>
+      <div class="field"><label for="modelName">Default model</label><input id="modelName" value="gpt-4o-mini" placeholder="Model ID" required></div>
+      <div class="field"><label for="permissionMode">Permission</label><select id="permissionMode"><option value="auto">Auto — run tools without approval prompts</option><option value="manual">Manual — approve each sensitive action</option></select></div>
+      <button class="connect-button" id="connectButton">Save and connect</button>
+      <div class="setup-note">Provider URL and model are stored in Mindchan's local database. API keys use your OS credential manager.</div>
+    </form>
+  </div>
+  <div class="setup hidden" id="profileSetup">
+    <section class="setup-card profile-card" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
+      <div class="setup-title"><h1 id="profileTitle">Welcome to Mindchan</h1></div>
+      <p id="profileDescription">Create a local profile to personalize Mindchan. Your profile stays in this dashboard's local database.</p>
+      <form id="loginForm" class="hidden">
+        <div class="field"><label for="loginPassword">Password</label><input id="loginPassword" type="password" autocomplete="current-password" required></div>
+        <button class="connect-button" id="loginButton">Unlock Mindchan</button>
+      </form>
+      <form id="profileForm" class="hidden">
+        <div class="profile-fields">
+          <div class="field"><label for="profileName">Name</label><input id="profileName" maxlength="80" autocomplete="name" required></div>
+          <div class="field"><label for="profileGithub">GitHub account <span class="field-optional">optional · info only</span></label><input id="profileGithub" maxlength="200" placeholder="@username or profile URL"></div>
+          <div class="field"><label for="profilePronouns">Pronouns <span class="field-optional">optional</span></label><input id="profilePronouns" maxlength="120" placeholder="e.g. they/them"></div>
+          <div class="field"><label for="profileHobbies">Hobbies and interests <span class="field-optional">optional</span></label><textarea id="profileHobbies" maxlength="500" rows="2" placeholder="What do you enjoy?"></textarea></div>
+          <div class="field">
+            <label for="profileObjective">Main objective for using Mindchan</label>
+            <select id="profileObjective" required>
+              <option value="">Choose an objective…</option>
+              <optgroup label="Personal productivity">
+                <option>Plan my day and manage tasks</option>
+                <option>Stay focused and make progress</option>
+                <option>Build better habits and routines</option>
+                <option>Set goals and track progress</option>
+                <option>Organize notes and personal projects</option>
+                <option>Make decisions and think through problems</option>
+                <option>Learn new subjects and skills</option>
+                <option>Improve my writing and communication</option>
+              </optgroup>
+              <optgroup label="Software and technology">
+                <option>Write, debug, and understand code</option>
+                <option>Plan software architecture and technical work</option>
+                <option>Learn programming and technology</option>
+                <option>Automate repetitive tasks</option>
+                <option>Analyze data and create reports</option>
+                <option>Research technical topics</option>
+                <option>Build AI and machine-learning projects</option>
+              </optgroup>
+              <optgroup label="Work and business">
+                <option>Manage projects and team workflows</option>
+                <option>Grow a business or startup</option>
+                <option>Research markets and competitors</option>
+                <option>Find and qualify sales leads</option>
+                <option>Improve marketing and content strategy</option>
+                <option>Write business documents and proposals</option>
+                <option>Improve customer support and operations</option>
+                <option>Prepare for meetings and presentations</option>
+                <option>Advance my career or find a job</option>
+                <option>Manage personal finances</option>
+              </optgroup>
+              <optgroup label="Creative and everyday life">
+                <option>Brainstorm creative ideas</option>
+                <option>Create stories, articles, or other content</option>
+                <option>Plan a trip or personal event</option>
+                <option>Explore health and wellbeing information</option>
+                <option>Support teaching, tutoring, or education</option>
+                <option>Research topics and summarize sources</option>
+              </optgroup>
+              <option value="custom">Other — write my own</option>
+            </select>
+          </div>
+          <div class="field hidden" id="customObjectiveField"><label for="customObjective">Your objective</label><textarea id="customObjective" maxlength="500" rows="2" placeholder="What would you like Mindchan to help you with?"></textarea></div>
+        </div>
+        <div class="field" id="createPasswordField"><label for="createPassword">Create a local password</label><input id="createPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"><span class="field-optional">At least 8 characters. This unlocks this local dashboard; it is not sent to GitHub or your model provider.</span></div>
+        <div class="field" id="confirmPasswordField"><label for="confirmPassword">Confirm password</label><input id="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"></div>
+        <div class="field hidden" id="currentPasswordField"><label for="currentPassword">Current password</label><input id="currentPassword" type="password" autocomplete="current-password"></div>
+        <div class="field hidden" id="newPasswordField"><label for="newPassword">Change password <span class="field-optional">optional · 8 characters minimum</span></label><input id="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="256"></div>
+        <button class="connect-button" id="saveProfileButton">Create profile</button>
+      </form>
+      <div class="profile-error hidden" id="profileError" role="alert"></div>
+      <button class="profile-logout hidden" id="closeProfileButton" type="button">Cancel</button>
+      <button class="profile-logout hidden" id="logoutButton" type="button">Lock Mindchan</button>
+      <div class="setup-note">Your profile and password hash stay in Mindchan's local database. GitHub is optional profile information only.</div>
+    </section>
+  </div>
+  <div class="setup hidden" id="codeDirModal">
+    <form class="setup-card" id="codeDirForm">
+      <button type="button" class="setup-close icon-button" id="closeCodeDir" aria-label="Close">×</button>
+      <div class="setup-title"><h1>Choose a code directory</h1></div>
+      <p>Code mode scopes the agent's file and shell tools to the directory you choose.</p>
+      <div class="field">
+        <label for="codeDirInput">Directory path</label>
+        <input id="codeDirInput" placeholder="C:\Users\you\project" autocomplete="off" required>
+      </div>
+      <div class="code-dir-hint hidden" id="codeDirHint" role="alert"></div>
+      <button class="connect-button" id="confirmCodeDirButton" type="submit">Use this directory</button>
+      <button class="profile-logout" id="cancelCodeDirButton" type="button">Cancel</button>
+      <div class="setup-note">The path must exist on this machine. Your choice applies to the current session.</div>
+    </form>
+  </div>
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+</body>
+</html>
