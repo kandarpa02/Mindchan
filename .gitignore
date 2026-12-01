@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Mindchan workspace
+mindchan-workspace/
+mindchan-*/
+*.mindchan*
+mindchan*
+*.sqlite3

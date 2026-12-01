@@ -4,13 +4,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from parentheys.tools.approval import use_tool_approval_handler
-from parentheys.tools.system import (
+from mindchan.tools.approval import use_tool_approval_handler
+from mindchan.tools.system import (
     CreateDirectoryArgs,
     create_directory,
     validate_command,
 )
-from parentheys.tools.tools_registry import get_system_tools
+from mindchan.tools.tools_registry import get_system_tools
 
 
 class SystemToolPolicyTests(unittest.IsolatedAsyncioTestCase):
@@ -22,7 +22,7 @@ class SystemToolPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_create_directory_creates_nested_workspace_path(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
-            with patch("parentheys.tools.system.WORKSPACE", workspace):
+            with patch("mindchan.tools.system.WORKSPACE", workspace):
                 result = await create_directory(
                     CreateDirectoryArgs(path="kanban-app/src/components")
                 )
@@ -55,7 +55,7 @@ class SystemToolPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         with use_tool_approval_handler(approve):
             with self.assertLogs(
-                "parentheys.tools.tools_registry",
+                "mindchan.tools.tools_registry",
                 level="ERROR",
             ):
                 result = await tool.on_invoke_tool(

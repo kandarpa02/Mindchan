@@ -5,11 +5,11 @@ from typing import Any
 from agents.tool_context import ToolContext
 from pydantic import BaseModel
 
-from parentheys.tools.approval import (
+from mindchan.tools.approval import (
     use_tool_approval_handler,
     use_tool_permission_mode,
 )
-from parentheys.tools.tools_registry import create_tool
+from mindchan.tools.tools_registry import create_tool
 
 
 class ActionArgs(BaseModel):
@@ -61,7 +61,7 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_arguments='{"action":"write"}',
         )
         with use_tool_permission_mode("manual"):
-            with self.assertLogs("parentheys.tools.tools_registry", level="ERROR"):
+            with self.assertLogs("mindchan.tools.tools_registry", level="ERROR"):
                 result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         self.assertIn("PermissionError", json.loads(result))
@@ -153,7 +153,7 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_arguments='{"action":"write"}',
         )
 
-        with self.assertLogs("parentheys.tools.tools_registry", level="ERROR"):
+        with self.assertLogs("mindchan.tools.tools_registry", level="ERROR"):
             result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         failure = json.loads(result)

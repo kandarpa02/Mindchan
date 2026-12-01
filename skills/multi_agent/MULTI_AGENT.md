@@ -1,6 +1,6 @@
 ---
-name: multi_agent
-description: Parentheys Multi-Agent Coordination Skil Enables spawning, coordinating, and aggregating specialized sub-agents within Parentheys's single orchestration loop.
+name: multi-agent
+description: Mindchan Multi-Agent Coordination Skil Enables spawning, coordinating, and aggregating specialized sub-agents within Mindchan's single orchestration loop.
 Philosophy: Skills over processes. Sub-agents are focused contexts, not separate runtimes. They share the workspace, tools, and memory
 ---
 
@@ -216,7 +216,7 @@ if review["passed"]:
 
 ---
 
-## 9. Configuration (parentheys.yaml)
+## 9. Configuration (mindchan.yaml)
 
 ```yaml
 skills:
@@ -226,7 +226,7 @@ skills:
     max_parallel_agents: 4
     default_timeout_seconds: 120
     default_max_retries: 1
-    workspace_root: ".parentheys"
+    workspace_root: ".mindchan"
     git_integration: true
 ```
 

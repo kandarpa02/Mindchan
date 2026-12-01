@@ -1,5 +1,5 @@
 ---
-name: web_search
+name: web-search
 description: Search the web, investigate topics, verify claims, retrieve sources, and synthesize evidence-based answers. Use when a task requires current information, external knowledge, fact-checking, or online research.
 ---
 

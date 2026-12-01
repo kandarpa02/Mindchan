@@ -1,5 +1,5 @@
 ---
-name: ui_unslop
+name: ui-unslop
 description: "Redesigns generic, AI-generated or poorly crafted interfaces into distinctive, intentional product experiences. Audits and fixes spacing, color, icons, copy, typography, layout, details, visuals and motion through a systematic nine-pass design process. Removes common AI-design patterns such as excessive gradients, glows, emoji labels, decorative blobs, generic card layouts and inconsistent spacing. Preserves existing product functionality, features and content. Supports React, Tailwind CSS, HTML and CSS applications, dashboards and landing pages."
 ---
 

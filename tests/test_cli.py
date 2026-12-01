@@ -7,13 +7,13 @@ from unittest.mock import patch
 
 from typer.testing import CliRunner
 
-from parentheys.agents.storage import SQLiteStore
-from parentheys.cli import (
+from mindchan.agents.storage import SQLiteStore
+from mindchan.cli import (
     _dashboard_loop_factory,
     _handle_expected_windows_disconnect,
     app,
 )
-from parentheys.mcp import MCPManager
+from mindchan.mcp import MCPManager
 
 
 class CliTests(unittest.TestCase):
@@ -93,7 +93,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
+                {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp", str(source)])
 
@@ -123,7 +123,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
+                {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp-list", str(source)])
 
@@ -151,7 +151,7 @@ class CliTests(unittest.TestCase):
 
             with patch.dict(
                 "os.environ",
-                {"PARENTHEYS_MCP_CONFIG_DIR": str(config_dir)},
+                {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)},
             ):
                 result = self.runner.invoke(app, ["mcp-list", str(source)])
 
@@ -166,7 +166,7 @@ class CliTests(unittest.TestCase):
             store.set_provider("https://example.test/v1", "model")
             store.close()
 
-            with patch("parentheys.cli.DATABASE_PATH", database):
+            with patch("mindchan.cli.DATABASE_PATH", database):
                 result = self.runner.invoke(app, ["--reset"], input="n\n")
 
             self.assertEqual(result.exit_code, 0, result.output)
@@ -189,11 +189,11 @@ class CliTests(unittest.TestCase):
             wal.write_text("stale wal", encoding="utf-8")
             shm.write_text("stale shm", encoding="utf-8")
 
-            with patch("parentheys.cli.DATABASE_PATH", database):
+            with patch("mindchan.cli.DATABASE_PATH", database):
                 result = self.runner.invoke(app, ["--reset"], input="y\n")
 
             self.assertEqual(result.exit_code, 0, result.output)
-            self.assertIn("Created a fresh Parentheys database", result.output)
+            self.assertIn("Created a fresh Mindchan database", result.output)
             self.assertTrue(database.exists())
             self.assertFalse(wal.exists())
             self.assertFalse(shm.exists())
