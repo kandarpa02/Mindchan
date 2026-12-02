@@ -269,6 +269,24 @@ class SQLiteStore(StorageProvider):
             ).fetchone()
         return row["value"] if row is not None else "auto"
 
+    def set_last_workspace(self, path: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO dashboard_settings (setting, value)
+                VALUES ('last_workspace', ?)
+                ON CONFLICT(setting) DO UPDATE SET value = excluded.value
+                """,
+                (path,),
+            )
+
+    def get_last_workspace(self) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM dashboard_settings WHERE setting = 'last_workspace'"
+            ).fetchone()
+        return row["value"] if row is not None else None
+
     def has_profile(self) -> bool:
         with self._connection() as connection:
             row = connection.execute(

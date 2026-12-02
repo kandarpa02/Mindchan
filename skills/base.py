@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+import yaml
 
 SKILLS_DIR = Path(__file__).resolve().parent
 
@@ -33,31 +34,35 @@ def _read_skill_metadata(name: str) -> tuple[str, str]:
         raise ValueError(f"Unknown skill: {name}")
 
     if not path.is_file():
-        raise FileNotFoundError(
-            f"Skill documentation not found: {path}"
-        )
+        raise FileNotFoundError(f"Skill documentation not found: {path}")
 
     content = path.read_text(encoding="utf-8")
     match = _FRONTMATTER_PATTERN.match(content)
+
     if match is None:
         raise ValueError(f"Skill metadata is missing: {path}")
 
-    metadata = {}
-    for line in match.group(1).splitlines():
-        key, separator, value = line.partition(":")
-        if separator and key.strip() in {"name", "description"}:
-            metadata[key.strip()] = value.strip().strip("\"'")
+    try:
+        metadata = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML metadata in {path}: {exc}") from exc
 
     skill_name = metadata.get("name")
     description = metadata.get("description")
-    if not skill_name or not description:
-        raise ValueError(f"Skill name or description is missing: {path}")
+
+    if not isinstance(skill_name, str) or not skill_name.strip():
+        raise ValueError(f"Skill name is missing: {path}")
+
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError(f"Skill description is missing: {path}")
+
     if skill_name != normalized_name:
         raise ValueError(
-            f"Skill name mismatch for {path}: expected {normalized_name}, found {skill_name}"
+            f"Skill name mismatch for {path}: "
+            f"expected {normalized_name}, found {skill_name}"
         )
 
-    return description, content
+    return description.strip(), content
 
 
 def list_skills() -> list[dict[str, str]]:

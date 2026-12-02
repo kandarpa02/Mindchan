@@ -29,6 +29,14 @@
     welcomeRequestVersion: 0,
     mode: "normal",
     codeDirectory: null,
+    lastWorkspace: null,
+    pendingWorkspace: null,
+    workspaceDirectories: new Map(),
+    expandedDirectories: new Set(["."]),
+    loadingDirectories: new Set(),
+    truncatedDirectories: new Set(),
+    selectedFilePath: null,
+    previewRequestVersion: 0,
   };
   const CONTEXT_CATEGORIES = [
     {key: "agent_instructions", label: "Agent instructions", color: "instructions"},
@@ -1552,6 +1560,7 @@
         }
       }
       await Promise.all([loadChats(), loadMemories()]);
+      if (responseCompleted && state.mode === "code") await refreshWorkspace();
     } catch (error) {
       showError(error.message);
       recordWorkflow({state: "error", title: error.message});
@@ -1704,43 +1713,396 @@
     setProfileError("");
     if (!profileExists) setProfileMode("create");
   }
+  function renderFileTree() {
+    const tree = $("fileTree");
+    tree.replaceChildren();
+    const rootEntries = state.workspaceDirectories.get(".");
+    if (!rootEntries) {
+      if (state.loadingDirectories.has(".")) {
+        const loading = document.createElement("div");
+        loading.className = "explorer-loading";
+        loading.textContent = "Loading project files…";
+        tree.appendChild(loading);
+      }
+      return;
+    }
+    if (!rootEntries.length) {
+      const empty = document.createElement("div");
+      empty.className = "explorer-loading";
+      empty.textContent = "This workspace is empty.";
+      tree.appendChild(empty);
+      return;
+    }
+    renderDirectoryEntries(tree, rootEntries, 0);
+    if (state.truncatedDirectories.has(".")) {
+      const truncated = document.createElement("div");
+      truncated.className = "explorer-loading";
+      truncated.textContent = "Showing the first 2,000 items.";
+      tree.appendChild(truncated);
+    }
+  }
+  function renderDirectoryEntries(container, entries, depth) {
+    for (const entry of entries) {
+      const item = document.createElement("div");
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = `tree-row${entry.is_dir ? " directory" : " file"}${state.selectedFilePath === entry.path ? " selected" : ""}`;
+      row.style.setProperty("--tree-depth", String(depth));
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("aria-level", String(depth + 1));
+      if (entry.is_dir) row.setAttribute("aria-expanded", String(state.expandedDirectories.has(entry.path)));
+      if (!entry.is_dir) row.setAttribute("aria-selected", String(state.selectedFilePath === entry.path));
+      const caret = document.createElement("span");
+      caret.className = "tree-caret";
+      caret.textContent = entry.is_dir
+        ? (state.expandedDirectories.has(entry.path) ? "⌄" : "›")
+        : "";
+      const icon = document.createElement("span");
+      icon.className = "tree-icon";
+      icon.textContent = entry.is_dir ? "▰" : fileTypeLabel(entry.extension);
+      const name = document.createElement("span");
+      name.className = "tree-name";
+      name.textContent = entry.name;
+      row.append(caret, icon, name);
+      row.addEventListener("click", async () => {
+        if (!entry.is_dir) {
+          await selectWorkspaceFile(entry.path);
+          return;
+        }
+        if (state.expandedDirectories.has(entry.path)) {
+          state.expandedDirectories.delete(entry.path);
+          renderFileTree();
+          return;
+        }
+        state.expandedDirectories.add(entry.path);
+        renderFileTree();
+        if (!state.workspaceDirectories.has(entry.path)) {
+          await loadWorkspaceDirectory(entry.path);
+        }
+      });
+      item.appendChild(row);
+      if (entry.is_dir && state.expandedDirectories.has(entry.path)) {
+        const children = document.createElement("div");
+        children.className = "tree-children";
+        children.setAttribute("role", "group");
+        if (state.loadingDirectories.has(entry.path)) {
+          const loading = document.createElement("div");
+          loading.className = "explorer-loading";
+          loading.textContent = "Loading…";
+          children.appendChild(loading);
+        } else if (state.workspaceDirectories.has(entry.path)) {
+          const nested = state.workspaceDirectories.get(entry.path);
+          if (nested.length) renderDirectoryEntries(children, nested, depth + 1);
+          else {
+            const empty = document.createElement("div");
+            empty.className = "explorer-loading";
+            empty.textContent = "Empty folder";
+            children.appendChild(empty);
+          }
+          if (state.truncatedDirectories.has(entry.path)) {
+            const truncated = document.createElement("div");
+            truncated.className = "explorer-loading";
+            truncated.textContent = "Showing the first 2,000 items.";
+            children.appendChild(truncated);
+          }
+        }
+        item.appendChild(children);
+      }
+      container.appendChild(item);
+    }
+  }
+  function fileTypeLabel(extension) {
+    const labels = {
+      py: "PY", js: "JS", jsx: "JS", ts: "TS", tsx: "TS", html: "HTM",
+      css: "CSS", scss: "CSS", json: "{}", md: "MD", yaml: "YML", yml: "YML",
+      toml: "TOML", xml: "XML", sql: "SQL", sh: "SH", go: "GO", rs: "RS",
+    };
+    return labels[extension] || (extension ? extension.slice(0, 4).toUpperCase() : "TXT");
+  }
+  async function loadWorkspaceDirectory(path, rerender = true) {
+    if (state.loadingDirectories.has(path)) return;
+    state.loadingDirectories.add(path);
+    if (rerender) renderFileTree();
+    try {
+      const query = new URLSearchParams({path});
+      const result = await request(`/api/workspace/tree?${query}`);
+      state.workspaceDirectories.set(path, result.entries);
+      if (result.truncated) state.truncatedDirectories.add(path);
+      else state.truncatedDirectories.delete(path);
+      if (path === ".") $("treeError").classList.add("hidden");
+    } catch (error) {
+      if (path === ".") {
+        $("treeError").textContent = error.message;
+        $("treeError").classList.remove("hidden");
+      } else {
+        toast(error.message);
+      }
+      state.workspaceDirectories.set(path, []);
+    } finally {
+      state.loadingDirectories.delete(path);
+      if (rerender) renderFileTree();
+    }
+  }
+  async function refreshWorkspace() {
+    if (state.mode !== "code" || !state.codeDirectory) return;
+    state.workspaceDirectories.clear();
+    state.expandedDirectories = new Set(["."]);
+    state.loadingDirectories.clear();
+    state.truncatedDirectories.clear();
+    $("treeError").classList.add("hidden");
+    renderFileTree();
+    await loadWorkspaceDirectory(".", false);
+    if (state.selectedFilePath) {
+      const segments = state.selectedFilePath.split("/");
+      for (let index = 1; index < segments.length; index++) {
+        const parent = segments.slice(0, index).join("/");
+        state.expandedDirectories.add(parent);
+        await loadWorkspaceDirectory(parent, false);
+      }
+    }
+    renderFileTree();
+    if (state.selectedFilePath) await loadWorkspaceFile(state.selectedFilePath);
+  }
+  function toggleWorkspaceFolderForm() {
+    const form = $("workspaceFolderForm");
+    const opening = form.classList.contains("hidden");
+    form.classList.toggle("hidden", !opening);
+    $("treeError").classList.add("hidden");
+    if (!opening) {
+      $("workspaceFolderName").value = "";
+    } else {
+      $("workspaceFolderName").focus();
+    }
+  }
+  async function submitWorkspaceFolder(event) {
+    event.preventDefault();
+    if (!state.codeDirectory) return;
+    const name = $("workspaceFolderName").value.trim();
+    const button = $("confirmWorkspaceFolder");
+    if (!name) {
+      $("treeError").textContent = "Enter a name for the new folder.";
+      $("treeError").classList.remove("hidden");
+      return;
+    }
+    button.disabled = true;
+    try {
+      await createFolderAt(state.codeDirectory, name);
+      $("workspaceFolderForm").classList.add("hidden");
+      $("workspaceFolderName").value = "";
+      await refreshWorkspace();
+      toast(`Created ${name}`);
+    } catch (error) {
+      $("treeError").textContent = error.message;
+      $("treeError").classList.remove("hidden");
+    } finally {
+      button.disabled = false;
+    }
+  }
+  function languageForPath(path) {
+    const extension = path.split(".").pop().toLowerCase();
+    const languages = {
+      py: "python", js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript",
+      ts: "typescript", tsx: "typescript", html: "html", htm: "html", xml: "html",
+      css: "css", scss: "css", json: "json", md: "markdown", markdown: "markdown",
+      yaml: "yaml", yml: "yaml", toml: "toml", sh: "shell", bash: "shell",
+      sql: "sql", go: "go", rs: "rust", java: "java", c: "c", h: "c", cpp: "cpp",
+    };
+    return languages[extension] || "text";
+  }
+  function escapeHtml(text) {
+    return text.replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[character]);
+  }
+  function highlightSource(content, language) {
+    const lineComment = ["python", "yaml", "toml", "shell"].includes(language)
+      ? "#[^\\n]*"
+      : language === "sql" ? "--[^\\n]*"
+        : ["javascript", "typescript", "css", "go", "rust", "java", "c", "cpp"].includes(language)
+          ? "\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/"
+          : ["html", "markdown"].includes(language) ? "<!--[\\s\\S]*?-->" : "(?!)";
+    const tag = language === "html" ? "<\\/?[A-Za-z][A-Za-z0-9:-]*" : "(?!)";
+    const strings = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'`;
+    const keywords = language === "json"
+      ? "true|false|null"
+      : "as|async|await|break|case|catch|class|const|continue|def|else|elif|export|extends|false|finally|for|from|function|if|import|in|interface|let|new|null|of|return|self|static|super|switch|this|throw|true|try|type|var|while|with|yield";
+    const tokens = new RegExp(
+      `(${lineComment})|(${tag})|(${strings})|(\\b(?:${keywords})\\b)|(\\b\\d+(?:\\.\\d+)?\\b)`,
+      "g",
+    );
+    let output = "";
+    let previous = 0;
+    for (const match of content.matchAll(tokens)) {
+      output += escapeHtml(content.slice(previous, match.index));
+      const type = match[1] ? "comment"
+        : match[2] ? "tag"
+          : match[3] ? "string"
+            : match[4] ? "keyword"
+              : "number";
+      output += `<span class="syntax-${type}">${escapeHtml(match[0])}</span>`;
+      previous = match.index + match[0].length;
+    }
+    return output + escapeHtml(content.slice(previous));
+  }
+  async function selectWorkspaceFile(path) {
+    state.selectedFilePath = path;
+    renderFileTree();
+    await loadWorkspaceFile(path);
+  }
+  async function loadWorkspaceFile(path) {
+    const version = ++state.previewRequestVersion;
+    $("previewFileName").textContent = workspaceName(path);
+    $("previewFilePath").textContent = path;
+    $("previewError").classList.add("hidden");
+    $("previewEmptyState").classList.add("hidden");
+    $("previewCode").classList.add("hidden");
+    try {
+      const query = new URLSearchParams({path});
+      const result = await request(`/api/workspace/file?${query}`);
+      if (version !== state.previewRequestVersion) return;
+      const language = languageForPath(path);
+      $("previewSource").innerHTML = highlightSource(result.content, language);
+      $("previewSource").setAttribute("data-language", language);
+      $("previewLineNumbers").textContent = result.content
+        .split("\n")
+        .map((_, index) => String(index + 1))
+        .join("\n");
+      $("previewFileName").textContent = result.name || workspaceName(path);
+      $("previewCode").classList.remove("hidden");
+    } catch (error) {
+      if (version !== state.previewRequestVersion) return;
+      $("previewError").textContent = error.message;
+      $("previewError").classList.remove("hidden");
+    }
+  }
+  function workspaceName(path) {
+    return path.split(/[\\/]+/).filter(Boolean).pop() || path;
+  }
+  function showSelectedWorkspace(path) {
+    state.pendingWorkspace = path || null;
+    $("selectedCodeDir").textContent = path || "Choose a folder on this computer.";
+    $("confirmCodeDirButton").disabled = !path;
+    $("createSelectedWorkspaceFolder").disabled = !path;
+  }
   function applyMode(mode, codeDirectory) {
+    const previousMode = state.mode;
+    const wasCodeMode = previousMode === "code";
     state.mode = mode === "code" ? "code" : "normal";
     state.codeDirectory = state.mode === "code" ? (codeDirectory || null) : null;
-    $("normalModeBtn").classList.toggle("active", state.mode === "normal");
-    $("codeModeBtn").classList.toggle("active", state.mode === "code");
-    const display = $("codeDirDisplay");
-    if (state.mode === "code" && state.codeDirectory) {
-      display.textContent = state.codeDirectory;
-      display.title = `Code mode — ${state.codeDirectory}`;
-      display.classList.remove("hidden");
-    } else if (state.mode === "code") {
-      display.textContent = "Choose directory…";
-      display.title = "Choose a code directory";
-      display.classList.remove("hidden");
-    } else {
-      display.classList.add("hidden");
+    const app = $("app");
+    const codeMode = state.mode === "code";
+    if (codeMode && !wasCodeMode) {
+      state.sidebarWasCollapsed = app.classList.contains("sidebar-collapsed");
+      state.drawerWasCollapsed = $("drawer").classList.contains("collapsed");
+      app.classList.remove("sidebar-collapsed");
+      $("drawer").classList.remove("collapsed");
+      app.classList.remove("drawer-collapsed");
+    } else if (!codeMode && wasCodeMode) {
+      app.classList.toggle("sidebar-collapsed", Boolean(state.sidebarWasCollapsed));
+      $("drawer").classList.toggle("collapsed", Boolean(state.drawerWasCollapsed));
+      app.classList.toggle("drawer-collapsed", Boolean(state.drawerWasCollapsed));
     }
-    $("messageInput").placeholder = state.mode === "code"
+    app.classList.toggle("code-mode", codeMode);
+    app.classList.remove("sidebar-open", "drawer-open");
+    document.body.classList.toggle("code-mode", codeMode);
+    $("projectExplorer").classList.toggle("hidden", !codeMode);
+    $("codePreviewPane").classList.toggle("hidden", !codeMode);
+    $("drawer").classList.remove("workflow-visible");
+    $("normalModeBtn").classList.toggle("active", !codeMode);
+    $("codeModeBtn").classList.toggle("active", codeMode);
+    $("sidebarToggle").title = codeMode ? "Toggle project explorer" : "Toggle conversation sidebar";
+    $("sidebarToggle").setAttribute("aria-label", $("sidebarToggle").title);
+    $("drawerToggle").title = codeMode ? "Toggle code preview" : "Toggle activity drawer";
+    $("drawerToggle").setAttribute("aria-label", $("drawerToggle").title);
+    const display = $("codeDirDisplay");
+    display.classList.toggle("hidden", !codeMode);
+    if (codeMode && state.codeDirectory) {
+      display.textContent = workspaceName(state.codeDirectory);
+      display.title = `Workspace — ${state.codeDirectory}`;
+      $("workspaceName").textContent = workspaceName(state.codeDirectory);
+      $("workspacePath").textContent = state.codeDirectory;
+      if (state.codeDirectory !== state.lastWorkspace) state.selectedFilePath = null;
+      state.lastWorkspace = state.codeDirectory;
+    } else if (codeMode) {
+      display.textContent = "Choose workspace…";
+      display.title = "Choose a code workspace";
+      $("workspaceName").textContent = "No workspace";
+      $("workspacePath").textContent = "";
+    }
+    const normalWidth = Math.max(220, Math.min(460, Number(localStorage.getItem("mindchan-drawer-width")) || 296));
+    const codeWidth = Math.max(300, Math.min(560, Number(localStorage.getItem("mindchan-code-preview-width")) || 400));
+    app.style.setProperty("--drawer-width", `${codeMode ? codeWidth : normalWidth}px`);
+    sidebarResizer.classList.remove("hidden");
+    drawerResizer.classList.toggle(
+      "hidden",
+      codeMode ? false : Boolean(state.drawerWasCollapsed),
+    );
+    $("messageInput").placeholder = codeMode
       ? "Describe the change you want in this project…"
       : "Message Mindchan…";
   }
   function openCodeDirModal() {
-    $("codeDirInput").value = state.codeDirectory || "";
     $("codeDirHint").classList.add("hidden");
+    $("newWorkspaceFolderName").value = "";
+    showSelectedWorkspace(state.codeDirectory || state.lastWorkspace);
     $("codeDirModal").classList.remove("hidden");
-    $("codeDirInput").focus();
   }
   function showCodeDirError(message) {
     const hint = $("codeDirHint");
     hint.textContent = message;
     hint.classList.remove("hidden");
   }
+  async function pickCodeDirectory() {
+    const button = $("browseCodeDirButton");
+    button.disabled = true;
+    $("codeDirHint").classList.add("hidden");
+    try {
+      const result = await request("/api/workspace/pick", {method: "POST"});
+      if (result.cancelled || !result.path) return;
+      showSelectedWorkspace(result.path);
+    } catch (error) {
+      showCodeDirError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+  async function createFolderAt(parentPath, name) {
+    return request("/api/workspace/create-folder", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({parent_path: parentPath, name}),
+    });
+  }
+  async function createSelectedWorkspaceFolder() {
+    const parentPath = state.pendingWorkspace;
+    const name = $("newWorkspaceFolderName").value.trim();
+    if (!parentPath) {
+      showCodeDirError("Choose a parent folder first.");
+      return;
+    }
+    if (!name) {
+      showCodeDirError("Enter a name for the new folder.");
+      return;
+    }
+    const button = $("createSelectedWorkspaceFolder");
+    button.disabled = true;
+    $("codeDirHint").classList.add("hidden");
+    try {
+      const result = await createFolderAt(parentPath, name);
+      showSelectedWorkspace(result.path);
+      $("newWorkspaceFolderName").value = "";
+      toast(`Created ${workspaceName(result.path)}`);
+    } catch (error) {
+      showCodeDirError(error.message);
+    } finally {
+      button.disabled = !state.pendingWorkspace;
+    }
+  }
   async function submitCodeDir(event) {
     if (event) event.preventDefault();
-    const path = $("codeDirInput").value.trim();
+    const path = state.pendingWorkspace;
     if (!path) {
-      showCodeDirError("Enter a directory path.");
+      showCodeDirError("Choose a workspace folder first.");
       return;
     }
     const button = $("confirmCodeDirButton");
@@ -1752,7 +2114,9 @@
         body: JSON.stringify({mode: "code", code_directory: path}),
       });
       applyMode(result.mode, result.code_directory);
+      state.lastWorkspace = result.code_directory;
       $("codeDirModal").classList.add("hidden");
+      await refreshWorkspace();
       toast(`Code mode: ${result.code_directory}`);
     } catch (error) {
       showCodeDirError(error.message);
@@ -1776,7 +2140,6 @@
       }
       return;
     }
-    // Code mode (or changing the directory while already in code mode).
     openCodeDirModal();
   }
   async function enterDashboard(provider) {
@@ -1789,7 +2152,9 @@
     state.model = provider.model;
     state.permission = provider.permission || "auto";
     state.baseUrl = provider.base_url;
+    state.lastWorkspace = provider.last_workspace || null;
     applyMode(provider.mode || "normal", provider.code_directory || null);
+    if (state.mode === "code" && state.codeDirectory) await refreshWorkspace();
     $("permissionMode").value = state.permission;
     $("baseUrl").value = state.baseUrl || $("baseUrl").value;
     $("modelName").value = provider.model;
@@ -2017,10 +2382,15 @@
   function resizePanel(handle, side) {
     let startX = 0;
     let startWidth = 0;
-    const widthKey = side === "left" ? "mindchan-sidebar-width" : "mindchan-drawer-width";
-    const minimum = side === "left" ? 200 : 220;
-    const maximum = side === "left" ? 420 : 460;
     const property = side === "left" ? "--sidebar-width" : "--drawer-width";
+    function settings() {
+      if (side === "left") {
+        return {widthKey: "mindchan-sidebar-width", minimum: 200, maximum: 420};
+      }
+      return state.mode === "code"
+        ? {widthKey: "mindchan-code-preview-width", minimum: 300, maximum: 560}
+        : {widthKey: "mindchan-drawer-width", minimum: 220, maximum: 460};
+    }
     handle.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
       startX = event.clientX;
@@ -2035,10 +2405,11 @@
       if (!handle.hasPointerCapture(event.pointerId)) return;
       const delta = event.clientX - startX;
       const proposed = side === "left" ? startWidth + delta : startWidth - delta;
+      const {minimum, maximum, widthKey} = settings();
       const oppositeWidth = side === "left"
         ? $("drawer").getBoundingClientRect().width
         : $("sidebar").getBoundingClientRect().width;
-      const availableMaximum = window.innerWidth - 420 - oppositeWidth - 12;
+      const availableMaximum = window.innerWidth - (state.mode === "code" ? 320 : 420) - oppositeWidth - 12;
       const width = Math.max(minimum, Math.min(maximum, availableMaximum, proposed));
       app.style.setProperty(property, `${width}px`);
       handle.setAttribute("aria-valuenow", String(Math.round(width)));
@@ -2054,10 +2425,11 @@
       const current = side === "left"
         ? $("sidebar").getBoundingClientRect().width
         : $("drawer").getBoundingClientRect().width;
+      const {minimum, maximum, widthKey} = settings();
       const oppositeWidth = side === "left"
         ? $("drawer").getBoundingClientRect().width
         : $("sidebar").getBoundingClientRect().width;
-      const availableMaximum = window.innerWidth - 420 - oppositeWidth - 12;
+      const availableMaximum = window.innerWidth - (state.mode === "code" ? 320 : 420) - oppositeWidth - 12;
       const width = Math.max(minimum, Math.min(maximum, availableMaximum, current + direction * 10));
       app.style.setProperty(property, `${width}px`);
       handle.setAttribute("aria-valuenow", String(Math.round(width)));
@@ -2073,9 +2445,36 @@
   });
   applyTheme(document.documentElement.dataset.theme);
   $("drawerToggle").addEventListener("click", () => {
+    if (state.mode === "code" && window.innerWidth <= 1000) {
+      const open = app.classList.toggle("drawer-open");
+      if (open) app.classList.remove("sidebar-open");
+      return;
+    }
     const collapsed = $("drawer").classList.toggle("collapsed");
     app.classList.toggle("drawer-collapsed", collapsed);
     drawerResizer.classList.toggle("hidden", collapsed);
+  });
+  $("sidebarToggle").addEventListener("click", () => {
+    if (state.mode === "code" && window.innerWidth <= 1000) {
+      const open = app.classList.toggle("sidebar-open");
+      if (open) app.classList.remove("drawer-open");
+      return;
+    }
+    app.classList.toggle("sidebar-collapsed");
+  });
+  $("closeProjectExplorer").addEventListener("click", () => {
+    app.classList.remove("sidebar-open");
+    $("sidebarToggle").focus();
+  });
+  $("closeCodePreview").addEventListener("click", () => {
+    app.classList.remove("drawer-open");
+    $("drawerToggle").focus();
+  });
+  $("codeActivityToggle").addEventListener("click", () => {
+    $("drawer").classList.add("workflow-visible");
+  });
+  $("showCodePreviewButton").addEventListener("click", () => {
+    $("drawer").classList.remove("workflow-visible");
   });
   $("settingsButton").addEventListener("click", () => {
     $("baseUrl").value = state.baseUrl || $("baseUrl").value;
@@ -2089,12 +2488,36 @@
   $("normalModeBtn").addEventListener("click", () => switchMode("normal"));
   $("codeModeBtn").addEventListener("click", () => switchMode("code"));
   $("codeDirDisplay").addEventListener("click", openCodeDirModal);
+  $("workspaceSwitchButton").addEventListener("click", openCodeDirModal);
   $("codeDirForm").addEventListener("submit", submitCodeDir);
+  $("browseCodeDirButton").addEventListener("click", pickCodeDirectory);
+  $("createSelectedWorkspaceFolder").addEventListener("click", createSelectedWorkspaceFolder);
+  $("newWorkspaceFolderName").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    createSelectedWorkspaceFolder();
+  });
+  $("refreshTree").addEventListener("click", refreshWorkspace);
+  $("createWorkspaceFolder").addEventListener("click", toggleWorkspaceFolderForm);
+  $("workspaceFolderForm").addEventListener("submit", submitWorkspaceFolder);
+  $("cancelWorkspaceFolder").addEventListener("click", () => {
+    $("workspaceFolderForm").classList.add("hidden");
+    $("workspaceFolderName").value = "";
+  });
   $("cancelCodeDirButton").addEventListener("click", () => $("codeDirModal").classList.add("hidden"));
   $("closeCodeDir").addEventListener("click", () => $("codeDirModal").classList.add("hidden"));
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !$("codeDirModal").classList.contains("hidden")) {
+    if (event.key !== "Escape") return;
+    if (!$("codeDirModal").classList.contains("hidden")) {
       $("codeDirModal").classList.add("hidden");
+      return;
+    }
+    if (app.classList.contains("sidebar-open")) {
+      app.classList.remove("sidebar-open");
+      $("sidebarToggle").focus();
+    } else if (app.classList.contains("drawer-open")) {
+      app.classList.remove("drawer-open");
+      $("drawerToggle").focus();
     }
   });
 

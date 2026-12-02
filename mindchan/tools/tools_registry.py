@@ -21,6 +21,9 @@ from .system import (
     ProcessManageArgs, process_manage,
     is_inside, readable_roots, resolve_path,
 )
+
+from .todo_tool import todo_write
+
 from .python_task import PythonTaskArgs, run_python_task
 
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
@@ -228,6 +231,11 @@ def get_system_tools() -> list[FunctionTool]:
             process_manage,
             requires_approval=lambda args: args.action in {"start", "stop"},
         ),
+        
+        *[
+            todo_write,
+            
+        ],
     ]
 
 

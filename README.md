@@ -45,6 +45,13 @@ Use Stop in the composer to cancel a run. Type `/skill` in the composer to
 browse available skills; selected skills appear as removable code-style chips
 and apply to the next message.
 
+Code Mode opens a native folder picker for a local project, with an option to
+create a project folder. Its explorer shows workspace files and folders, and
+selecting a text file opens a bounded, read-only source preview beside the chat.
+The last selected workspace path is remembered for the next Code Mode session;
+agent file changes continue to use Mindchan's workspace-scoped tools. Use the
+Activity control in the preview panel to view the current workflow and context.
+
 On first use, create a local profile with a password, pronouns, interests, and
 a main objective. The password is stored as a salted hash and unlocks the
 dashboard locally; it is not sent to GitHub or the model provider. GitHub

@@ -1193,6 +1193,163 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 response = client.post("/api/mode", json={"mode": "code"})
                 self.assertEqual(response.status_code, 422)
 
+    def test_workspace_tree_preview_and_path_boundaries(self):
+        import mindchan.tools.system as system_tools
+
+        original_workspace = system_tools.WORKSPACE
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "project"
+                (root / "src").mkdir(parents=True)
+                (root / "src" / "main.py").write_text("print('hello')\n", encoding="utf-8")
+                (root / "README.md").write_text("# Project\n", encoding="utf-8")
+                (root / ".git").mkdir()
+                (root / ".git" / "config").write_text("ignored", encoding="utf-8")
+                outside = Path(directory) / "outside.txt"
+                outside.write_text("outside workspace", encoding="utf-8")
+
+                app = create_app(Path(directory) / "dashboard.sqlite3")
+                with TestClient(app, base_url="http://127.0.0.1") as client:
+                    create_test_profile(client)
+                    selected = client.post(
+                        "/api/mode",
+                        json={"mode": "code", "code_directory": str(root)},
+                    )
+                    self.assertEqual(selected.status_code, 200)
+
+                    top_level = client.get("/api/workspace/tree").json()["entries"]
+                    self.assertEqual(
+                        [(entry["name"], entry["is_dir"]) for entry in top_level],
+                        [("src", True), ("README.md", False)],
+                    )
+                    nested = client.get("/api/workspace/tree", params={"path": "src"})
+                    self.assertEqual(nested.status_code, 200)
+                    self.assertEqual(nested.json()["entries"][0]["path"], "src/main.py")
+
+                    preview = client.get(
+                        "/api/workspace/file",
+                        params={"path": "src/main.py"},
+                    )
+                    self.assertEqual(preview.status_code, 200)
+                    self.assertEqual(
+                        preview.json()["content"].replace("\r\n", "\n"),
+                        "print('hello')\n",
+                    )
+                    self.assertEqual(preview.json()["name"], "main.py")
+
+                    traversal = client.get(
+                        "/api/workspace/file",
+                        params={"path": "../outside.txt"},
+                    )
+                    self.assertEqual(traversal.status_code, 403)
+                    absolute = client.get(
+                        "/api/workspace/tree",
+                        params={"path": str(outside.parent)},
+                    )
+                    self.assertEqual(absolute.status_code, 403)
+        finally:
+            system_tools.WORKSPACE = original_workspace
+
+    def test_workspace_preview_rejects_large_and_binary_files(self):
+        import mindchan.tools.system as system_tools
+
+        original_workspace = system_tools.WORKSPACE
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "project"
+                root.mkdir()
+                (root / "large.txt").write_bytes(b"x" * (512 * 1024 + 1))
+                (root / "image.bin").write_bytes(b"\x00\x01\x02")
+                app = create_app(Path(directory) / "dashboard.sqlite3")
+                with TestClient(app, base_url="http://127.0.0.1") as client:
+                    create_test_profile(client)
+                    client.post(
+                        "/api/mode",
+                        json={"mode": "code", "code_directory": str(root)},
+                    )
+                    large = client.get("/api/workspace/file", params={"path": "large.txt"})
+                    binary = client.get("/api/workspace/file", params={"path": "image.bin"})
+                    self.assertEqual(large.status_code, 413)
+                    self.assertEqual(binary.status_code, 415)
+        finally:
+            system_tools.WORKSPACE = original_workspace
+
+    def test_workspace_folder_creation_and_native_picker(self):
+        from mindchan.dashboard import WorkspacePickerError
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory) / "projects"
+            parent.mkdir()
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
+                with patch(
+                    "mindchan.dashboard._pick_workspace_directory",
+                    return_value=str(parent),
+                ):
+                    picked = client.post("/api/workspace/pick")
+                self.assertEqual(picked.status_code, 200)
+                self.assertEqual(picked.json()["path"], str(parent.resolve()))
+
+                created = client.post(
+                    "/api/workspace/create-folder",
+                    json={"parent_path": str(parent), "name": "new-project"},
+                )
+                self.assertEqual(created.status_code, 200)
+                self.assertTrue((parent / "new-project").is_dir())
+                duplicate = client.post(
+                    "/api/workspace/create-folder",
+                    json={"parent_path": str(parent), "name": "new-project"},
+                )
+                self.assertEqual(duplicate.status_code, 409)
+                traversal = client.post(
+                    "/api/workspace/create-folder",
+                    json={"parent_path": str(parent), "name": "../escape"},
+                )
+                self.assertEqual(traversal.status_code, 422)
+                with patch(
+                    "mindchan.dashboard._pick_workspace_directory",
+                    side_effect=WorkspacePickerError("picker unavailable"),
+                ):
+                    unavailable = client.post("/api/workspace/pick")
+                self.assertEqual(unavailable.status_code, 503)
+
+    def test_last_workspace_is_remembered_but_requires_unlock(self):
+        import mindchan.tools.system as system_tools
+
+        original_workspace = system_tools.WORKSPACE
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                database = Path(directory) / "dashboard.sqlite3"
+                project = Path(directory) / "project"
+                project.mkdir()
+                app = create_app(database)
+                with TestClient(app, base_url="http://127.0.0.1") as client:
+                    create_test_profile(client)
+                    self.assertIsNone(client.get("/api/status").json()["last_workspace"])
+                    selected = client.post(
+                        "/api/mode",
+                        json={"mode": "code", "code_directory": str(project)},
+                    )
+                    self.assertEqual(selected.status_code, 200)
+                    client.post("/api/auth/logout")
+                    locked_status = client.get("/api/status").json()
+                    self.assertIsNone(locked_status["code_directory"])
+                    self.assertIsNone(locked_status["last_workspace"])
+
+                restarted = create_app(database)
+                with TestClient(restarted, base_url="http://127.0.0.1") as client:
+                    self.assertIsNone(client.get("/api/status").json()["last_workspace"])
+                    login = client.post(
+                        "/api/auth/login",
+                        json={"password": "test-profile-password"},
+                    )
+                    self.assertEqual(login.status_code, 200)
+                    status = client.get("/api/status").json()
+                    self.assertEqual(status["last_workspace"], str(project.resolve()))
+        finally:
+            system_tools.WORKSPACE = original_workspace
+
 
 if __name__ == "__main__":
     unittest.main()

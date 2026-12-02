@@ -1,6 +1,6 @@
 ---
 name: lead-generation
-description: >-
+description:
   Source, qualify, enrich, and research a B2B lead list from an Ideal Customer Profile, end to end.
   Use this skill whenever the user wants to "find leads", "source prospects", "build a lead list",
   "get me leads for [ICP]", "scrape leads", "find companies that match", "build a prospect list",

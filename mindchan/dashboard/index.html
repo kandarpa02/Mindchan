@@ -19,24 +19,51 @@
 <body>
   <div class="app" id="app">
     <aside class="sidebar" id="sidebar">
-      <a class="brand" href="/" aria-label="Mindchan home"><span>Mindchan</span></a>
-      <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
-      <div class="side-label">Conversations</div>
-      <nav class="chat-list" id="chatList"></nav>
+      <a class="brand" href="/" aria-label="Mindchan home"><img class="brand-mark" src="/static/brand-logo.png" alt="" width="32" height="32"><span>Mindchan</span></a>
+      <div id="chatSidebar">
+        <button class="new-chat" id="newChat"><span>＋</span> New chat</button>
+        <div class="side-label">Conversations</div>
+        <nav class="chat-list" id="chatList"></nav>
+      </div>
+      <section class="project-explorer hidden" id="projectExplorer" aria-label="Project explorer">
+        <div class="explorer-heading">
+          <div class="side-label">Project</div>
+          <div class="explorer-heading-actions">
+            <button class="small-button" id="workspaceSwitchButton" type="button" title="Switch workspace" aria-label="Switch workspace">⌄</button>
+            <button class="small-button mobile-panel-close" id="closeProjectExplorer" type="button" title="Close project explorer" aria-label="Close project explorer">×</button>
+          </div>
+        </div>
+        <div class="workspace-summary">
+          <strong id="workspaceName">No workspace</strong>
+          <span id="workspacePath"></span>
+        </div>
+        <div class="explorer-actions">
+          <button class="small-button" id="refreshTree" type="button" title="Refresh files" aria-label="Refresh files">↻</button>
+          <button class="small-button" id="createWorkspaceFolder" type="button" title="Create folder in workspace">＋ Folder</button>
+        </div>
+        <form class="workspace-folder-form hidden" id="workspaceFolderForm">
+          <input id="workspaceFolderName" maxlength="255" placeholder="New folder name" aria-label="New folder name" autocomplete="off">
+          <button class="small-button" id="confirmWorkspaceFolder" type="submit">Create</button>
+          <button class="small-button" id="cancelWorkspaceFolder" type="button" aria-label="Cancel folder creation">×</button>
+        </form>
+        <div class="explorer-error hidden" id="treeError" role="alert"></div>
+        <nav class="file-tree" id="fileTree" role="tree" aria-label="Workspace files"></nav>
+      </section>
     </aside>
-    <div class="resize-handle" id="sidebarResizer" role="separator" aria-label="Resize conversation sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="420" tabindex="0"></div>
+    <div class="resize-handle" id="sidebarResizer" role="separator" aria-label="Resize project and conversation sidebar" aria-orientation="vertical" aria-valuemin="200" aria-valuemax="420" tabindex="0"></div>
     <main class="center">
       <header class="topbar">
         <div class="topbar-left">
           <div class="top-mode-switch">
             <button class="mode-button active" id="normalModeBtn" title="Normal Mode" aria-label="Normal Mode">💬</button>
             <button class="mode-button" id="codeModeBtn" title="Code Mode" aria-label="Code Mode">&lt;/&gt;</button>
-            <span class="code-dir-display hidden" id="codeDirDisplay" title="Current code directory"></span>
+            <button class="code-dir-display hidden" id="codeDirDisplay" type="button" title="Current code workspace"></button>
           </div>
           <div class="top-title" id="chatTitle">New chat</div>
         </div>
         <div class="top-actions">
           <select class="model-select" id="modelSelect" aria-label="Model"></select>
+          <button class="icon-button" id="sidebarToggle" title="Toggle project sidebar" aria-label="Toggle project sidebar">☰</button>
           <button class="icon-button" id="themeToggle" title="Switch to light mode" aria-label="Switch to light mode">☼</button>
           <button class="icon-button" id="drawerToggle" title="Toggle activity drawer" aria-label="Toggle activity drawer">☷</button>
           <button class="icon-button" id="profileButton" title="Profile" aria-label="Profile">●</button>
@@ -73,24 +100,52 @@
     </main>
     <div class="resize-handle" id="drawerResizer" role="separator" aria-label="Resize activity sidebar" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="460" tabindex="0"></div>
     <aside class="drawer" id="drawer">
-      <div class="drawer-head">
-        <div><h2>Workflow</h2></div>
-        <div class="live" id="liveState"><span class="live-dot"></span><span id="liveText">Ready</span></div>
-      </div>
-      <div class="section-label">Context window</div>
-      <div class="context-widget" id="contextWidget" title="Token counts are estimates based on roughly four characters per token. Context-window limits are shown only when the provider exposes them.">
-        <div class="context-summary" id="contextUsage">Estimated context —</div>
-        <div class="context-meter-row">
-          <div class="context-bar" id="contextBar" role="img" aria-label="Context estimates unavailable"></div>
-          <div class="context-legend" id="contextLegend"></div>
+      <section class="code-preview-pane hidden" id="codePreviewPane" aria-label="Code preview">
+        <div class="preview-head">
+          <div>
+            <div class="section-label">Code preview</div>
+            <h2 id="previewFileName">Select a file</h2>
+          </div>
+          <div class="preview-head-actions">
+            <button class="small-button" id="codeActivityToggle" type="button" title="Show workflow activity">Activity</button>
+            <button class="small-button mobile-panel-close" id="closeCodePreview" type="button" title="Close code preview" aria-label="Close code preview">×</button>
+          </div>
         </div>
-      </div>
-      <div class="section-label">This turn</div>
-      <div class="activity" id="activity"><div class="activity-empty">The agent's steps will appear here as it works.</div></div>
-      <div class="section-label">Skills</div>
-      <div class="skills" id="skills"><div class="activity-empty">Skills load when the task needs them.</div></div>
-      <div class="section-label memories-label">Saved memories <span id="memoryCount"></span></div>
-      <div class="memory-list" id="memories"><div class="activity-empty">Ask Mindchan to remember something useful.</div></div>
+        <div class="preview-path" id="previewFilePath"></div>
+        <div class="preview-empty" id="previewEmptyState">
+          <span class="preview-empty-mark">&lt;/&gt;</span>
+          <strong>Choose a file to preview</strong>
+          <span>Source stays in your workspace and is read only here.</span>
+        </div>
+        <div class="preview-error hidden" id="previewError" role="alert"></div>
+        <div class="preview-code hidden" id="previewCode">
+          <pre class="line-numbers" id="previewLineNumbers" aria-hidden="true"></pre>
+          <pre class="source-code"><code id="previewSource"></code></pre>
+        </div>
+      </section>
+      <section class="workflow-pane" id="workflowPane">
+        <div class="drawer-head">
+          <div><h2>Workflow</h2></div>
+          <div class="workflow-head-actions">
+            <div class="live" id="liveState"><span class="live-dot"></span><span id="liveText">Ready</span></div>
+            <button class="small-button hidden" id="showCodePreviewButton" type="button" title="Show code preview">Preview</button>
+          </div>
+        </div>
+        <div class="section-label">Context window</div>
+        <div class="context-widget" id="contextWidget" title="Token counts are estimates based on roughly four characters per token. Context-window limits are shown only when the provider exposes them.">
+          <div class="context-summary" id="contextUsage">Estimated context —</div>
+          <div class="context-meter-row">
+            <div class="context-bar" id="contextBar" role="img" aria-label="Context estimates unavailable"></div>
+            <div class="context-legend" id="contextLegend"></div>
+          </div>
+        </div>
+        <div class="section-label">This turn</div>
+        <div class="activity" id="activity"><div class="activity-empty">The agent's steps will appear here as it works.</div></div>
+        <div class="section-label">Skills</div>
+        <div class="skills" id="skills"><div class="activity-empty">Skills load when the task needs them.</div></div>
+        <div class="section-label memories-label">Saved memories <span id="memoryCount"></span></div>
+        <div class="memory-list" id="memories"><div class="activity-empty">Ask Mindchan to remember something useful.</div></div>
+      </section>
     </aside>
   </div>
 
@@ -184,16 +239,24 @@
   <div class="setup hidden" id="codeDirModal">
     <form class="setup-card" id="codeDirForm">
       <button type="button" class="setup-close icon-button" id="closeCodeDir" aria-label="Close">×</button>
-      <div class="setup-title"><h1>Choose a code directory</h1></div>
-      <p>Code mode scopes the agent's file and shell tools to the directory you choose.</p>
+      <div class="setup-title"><h1>Choose a workspace</h1></div>
+      <p>Code mode scopes the agent's file and shell tools to the project folder you choose.</p>
       <div class="field">
-        <label for="codeDirInput">Directory path</label>
-        <input id="codeDirInput" placeholder="C:\Users\you\project" autocomplete="off" required>
+        <label>Selected directory</label>
+        <div class="selected-directory" id="selectedCodeDir">Choose a folder on this computer.</div>
+        <button class="secondary-button" id="browseCodeDirButton" type="button">Browse folders…</button>
+      </div>
+      <div class="field">
+        <label for="newWorkspaceFolderName">Create a new folder here</label>
+        <div class="create-folder-row">
+          <input id="newWorkspaceFolderName" maxlength="255" placeholder="Folder name" autocomplete="off">
+          <button class="secondary-button" id="createSelectedWorkspaceFolder" type="button">Create</button>
+        </div>
       </div>
       <div class="code-dir-hint hidden" id="codeDirHint" role="alert"></div>
-      <button class="connect-button" id="confirmCodeDirButton" type="submit">Use this directory</button>
+      <button class="connect-button" id="confirmCodeDirButton" type="submit" disabled>Open workspace</button>
       <button class="profile-logout" id="cancelCodeDirButton" type="button">Cancel</button>
-      <div class="setup-note">The path must exist on this machine. Your choice applies to the current session.</div>
+      <div class="setup-note">Folder selection opens your operating system's native directory picker.</div>
     </form>
   </div>
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>

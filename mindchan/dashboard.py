@@ -28,6 +28,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputItemAddedEvent,
@@ -43,7 +44,7 @@ from .agents.workflow import MindchanClient
 from .agents.mindchan_code.base import CodingClient
 from .mcp import MCPManager
 from .tools.approval import use_tool_approval_handler, use_tool_permission_mode
-from .tools.system import resolve_path
+from .tools.system import SKIP_DIRECTORY_NAMES, is_inside, resolve_path
 from skills.base import list_skills, load_skill
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,13 @@ MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_RUN_WORKFLOW_EVENTS = 1000
 MAX_COMPLETED_RUNS = 20
+MAX_WORKSPACE_PREVIEW_BYTES = 512 * 1024
+MAX_WORKSPACE_ENTRIES = 2000
+WINDOWS_RESERVED_FOLDER_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
 PROFILE_SESSION_COOKIE = "mindchan_dashboard_session"
 PROFILE_SESSION_MAX_AGE = 30 * 24 * 60 * 60
 PASSWORD_HASH_ITERATIONS = 310_000
@@ -120,6 +128,11 @@ class ModeRequest(BaseModel):
     code_directory: str | None = Field(default=None, max_length=4096)
 
 
+class CreateWorkspaceFolderRequest(BaseModel):
+    parent_path: str = Field(min_length=1, max_length=4096)
+    name: str = Field(min_length=1, max_length=255)
+
+
 class ProfileRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=80)
     github_account: str = Field(default="", max_length=200)
@@ -140,6 +153,42 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=8, max_length=256)
+
+
+class WorkspacePickerError(RuntimeError):
+    pass
+
+
+def _pick_workspace_directory() -> str | None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise WorkspacePickerError(
+            "The native directory picker is unavailable in this Python installation."
+        ) from exc
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        raise WorkspacePickerError(
+            "The native directory picker could not be opened on this machine."
+        ) from exc
+
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        return filedialog.askdirectory(
+            parent=root,
+            title="Choose a Mindchan workspace",
+            mustexist=True,
+        ) or None
+    except tk.TclError as exc:
+        raise WorkspacePickerError(
+            "The native directory picker could not be opened on this machine."
+        ) from exc
+    finally:
+        root.destroy()
 
 
 def _hash_profile_password(password: str) -> tuple[str, str]:
@@ -602,6 +651,53 @@ def create_app(
             path="/",
         )
 
+    def active_workspace_root() -> Path:
+        if app.state.mode != "code" or not app.state.code_directory:
+            raise HTTPException(
+                status_code=409,
+                detail="Choose a workspace before browsing project files.",
+            )
+        try:
+            root = Path(app.state.code_directory).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=404,
+                detail="The active workspace is no longer available.",
+            ) from exc
+        if not root.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail="The active workspace is no longer available.",
+            )
+        return root
+
+    def resolve_workspace_path(raw_path: str, root: Path) -> Path:
+        try:
+            candidate = Path(raw_path or ".")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid workspace path: {exc}",
+            ) from exc
+        if candidate.is_absolute() or candidate.drive:
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace paths must be relative to the active project.",
+            )
+        try:
+            resolved = (root / candidate).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Could not resolve workspace path: {exc}",
+            ) from exc
+        if not is_inside(resolved, root):
+            raise HTTPException(
+                status_code=403,
+                detail="The requested path is outside the active workspace.",
+            )
+        return resolved
+
     async def stop_active_run(session_id: str) -> bool:
         async with active_runs_lock:
             active_run = active_runs.get(session_id)
@@ -643,6 +739,7 @@ def create_app(
         provider = store.get_provider()
         token = request.cookies.get(PROFILE_SESSION_COOKIE)
         expires_at = app.state.auth_sessions.get(token)
+        authenticated = expires_at is not None and expires_at > time.time()
         return {
             "configured": app.state.client is not None,
             "has_provider": provider is not None,
@@ -651,9 +748,197 @@ def create_app(
             "permission": store.get_permission_mode(),
             "credential_error": app.state.provider_error,
             "profile_exists": store.has_profile(),
-            "authenticated": expires_at is not None and expires_at > time.time(),
+            "authenticated": authenticated,
             "mode": app.state.mode,
-            "code_directory": app.state.code_directory,
+            "code_directory": app.state.code_directory if authenticated else None,
+            "last_workspace": store.get_last_workspace() if authenticated else None,
+        }
+
+    @app.post("/api/workspace/pick")
+    async def pick_workspace():
+        try:
+            selected = await run_in_threadpool(_pick_workspace_directory)
+        except WorkspacePickerError as exc:
+            logger.warning("Native workspace picker unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if not selected:
+            return {"path": None, "cancelled": True}
+        try:
+            path = Path(selected).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Could not access the selected directory: {exc}",
+            ) from exc
+        if not path.is_dir():
+            raise HTTPException(
+                status_code=422,
+                detail="The selected path is not a directory.",
+            )
+        return {"path": str(path), "cancelled": False}
+
+    @app.post("/api/workspace/create-folder")
+    async def create_workspace_folder(request: CreateWorkspaceFolderRequest):
+        parent_value = Path(request.parent_path).expanduser()
+        try:
+            parent = parent_value.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Could not access the selected parent directory: {exc}",
+            ) from exc
+        if not parent.is_dir():
+            raise HTTPException(
+                status_code=422,
+                detail="The selected parent path is not a directory.",
+            )
+
+        name = request.name.strip()
+        if (
+            not name
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or any(ord(char) < 32 for char in name)
+            or (
+                os.name == "nt"
+                and (
+                    any(char in name for char in '<>:"|?*')
+                    or name.endswith((" ", "."))
+                    or name.split(".", 1)[0].upper()
+                    in WINDOWS_RESERVED_FOLDER_NAMES
+                )
+            )
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Enter a valid folder name without path separators.",
+            )
+
+        target = parent / name
+        try:
+            await asyncio.to_thread(target.mkdir)
+        except FileExistsError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A file or folder named '{name}' already exists there.",
+            ) from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied while creating the folder: {exc}",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid folder name: {exc}",
+            ) from exc
+        except OSError as exc:
+            logger.exception("Could not create workspace folder")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not create the folder: {exc}",
+            ) from exc
+
+        return {"path": str(target.resolve(strict=True))}
+
+    @app.get("/api/workspace/tree")
+    async def workspace_tree(path: str = "."):
+        root = active_workspace_root()
+        directory = resolve_workspace_path(path, root)
+        if not directory.exists():
+            raise HTTPException(status_code=404, detail="Workspace directory not found.")
+        if not directory.is_dir():
+            raise HTTPException(status_code=422, detail="The selected path is not a directory.")
+
+        def list_entries():
+            entries = []
+            with os.scandir(directory) as children:
+                for child in children:
+                    child_path = Path(child.path)
+                    if child.is_dir(follow_symlinks=True) and child.name.lower() in SKIP_DIRECTORY_NAMES:
+                        continue
+                    resolved = child_path.resolve(strict=False)
+                    if not is_inside(resolved, root):
+                        continue
+                    entries.append({
+                        "name": child.name,
+                        "path": child_path.relative_to(root).as_posix(),
+                        "is_dir": child.is_dir(follow_symlinks=True),
+                        "extension": child_path.suffix.lower().lstrip("."),
+                    })
+                    if len(entries) > MAX_WORKSPACE_ENTRIES:
+                        break
+            entries.sort(key=lambda entry: (not entry["is_dir"], entry["name"].casefold()))
+            return entries[:MAX_WORKSPACE_ENTRIES], len(entries) > MAX_WORKSPACE_ENTRIES
+
+        try:
+            entries, truncated = await asyncio.to_thread(list_entries)
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied while listing this directory: {exc}",
+            ) from exc
+        except OSError as exc:
+            logger.exception("Could not list workspace directory")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not list this directory: {exc}",
+            ) from exc
+        return {"path": path, "entries": entries, "truncated": truncated}
+
+    @app.get("/api/workspace/file")
+    async def workspace_file(path: str):
+        root = active_workspace_root()
+        file_path = resolve_workspace_path(path, root)
+        if not file_path.exists() or not file_path.is_file():
+            raise HTTPException(status_code=404, detail="Workspace file not found.")
+        try:
+            size = await asyncio.to_thread(lambda: file_path.stat().st_size)
+            if size > MAX_WORKSPACE_PREVIEW_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="This file is too large to preview (512 KB maximum).",
+                )
+
+            def read_preview():
+                with file_path.open("rb") as source:
+                    return source.read(MAX_WORKSPACE_PREVIEW_BYTES + 1)
+
+            content = await asyncio.to_thread(read_preview)
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied while reading this file: {exc}",
+            ) from exc
+        except OSError as exc:
+            logger.exception("Could not read workspace preview")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not read this file: {exc}",
+            ) from exc
+        if len(content) > MAX_WORKSPACE_PREVIEW_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="This file is too large to preview (512 KB maximum).",
+            )
+        if b"\0" in content:
+            raise HTTPException(
+                status_code=415,
+                detail="Binary files cannot be shown in the code preview.",
+            )
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=415,
+                detail="This file is not valid UTF-8 text and cannot be previewed.",
+            ) from exc
+        return {
+            "path": path,
+            "name": file_path.name,
+            "content": text,
+            "size": len(content),
         }
 
     @app.post("/api/mode")
@@ -666,12 +951,16 @@ def create_app(
                     status_code=422,
                     detail="Code mode requires a directory path.",
                 )
-            dir_path = Path(request.code_directory).expanduser().resolve()
-            if not dir_path.exists() or not dir_path.is_dir():
+            try:
+                dir_path = Path(request.code_directory).expanduser().resolve(strict=True)
+            except (OSError, RuntimeError, ValueError) as exc:
                 raise HTTPException(
                     status_code=422,
-                    detail=f"Directory not found: {request.code_directory}",
-                )
+                    detail=f"Could not access the selected directory: {exc}",
+                ) from exc
+            if not dir_path.is_dir():
+                raise HTTPException(status_code=422, detail="The selected path is not a directory.")
+            store.set_last_workspace(str(dir_path))
             app.state.mode = "code"
             app.state.code_directory = str(dir_path)
             system_tools.set_workspace(dir_path)
