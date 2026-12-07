@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mindchan Frontend — localhost chat dashboard</title>
+  <meta name="description" content="Mindchan frontend guide: run the local dashboard, first-run setup, UI tour, SSE protocol, HTTP API, security model, and customization.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/mark.svg" alt="">
+        Mindchan <small>docs</small>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a href="sdk.html">SDK</a>
+        <a href="frontend.html" aria-current="page">Frontend</a>
+        <a class="optional" href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+        <button class="icon-button" id="tocToggle" type="button" aria-label="Toggle contents" aria-expanded="false">☰</button>
+        <button class="icon-button" id="themeToggle" type="button" aria-label="Toggle theme">☾</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="layout" id="main">
+    <nav class="toc" aria-label="On this page">
+      <div class="toc-title">Frontend guide</div>
+      <ol>
+        <li><a href="#overview">Overview</a></li>
+        <li><a href="#run">Run the dashboard</a></li>
+        <li><a href="#first-run">First-run setup</a></li>
+        <li><a href="#ui">Interface tour</a></li>
+        <li><a href="#architecture">How it works</a></li>
+        <li><a href="#protocol">Streaming protocol</a></li>
+        <li><a href="#api">HTTP API</a></li>
+        <li><a href="#data">Data and config</a></li>
+        <li><a href="#security">Security model</a></li>
+        <li><a href="#customize">Customizing</a></li>
+        <li><a href="#troubleshoot">Troubleshooting</a></li>
+      </ol>
+    </nav>
+
+    <div class="content">
+      <div class="eyebrow">Mindchan Frontend</div>
+      <h1>A localhost chat UI for the agent</h1>
+      <p class="lede">
+        The frontend is a FastAPI server plus a dependency-free browser app. It
+        gives Mindchan a real conversation surface: streamed answers, a tool and
+        reasoning timeline, interactive approvals, attachments, skills, saved
+        memories, and provider setup backed by your OS keyring.
+      </p>
+
+      <div class="badges">
+        <span class="badge"><strong>FastAPI</strong> + SSE</span>
+        <span class="badge"><strong>Vanilla</strong> JS/CSS</span>
+        <span class="badge"><strong>SQLite</strong> history</span>
+        <span class="badge"><strong>127.0.0.1</strong> only</span>
+        <span class="badge"><strong>No bundler</strong></span>
+      </div>
+
+      <h2 id="overview">Overview</h2>
+      <p>
+        The dashboard is what most people mean by “Mindchan” day to day. It runs
+        the same <code>MindchanClient</code> described in the
+        <a href="sdk.html">SDK guide</a>, then adds the pieces a chat product
+        needs:
+      </p>
+      <div class="feature-grid">
+        <div class="feature">
+          <h4>Conversations</h4>
+          <p>Multiple chats, rename and delete, history replayed from SQLite, and resumable runs.</p>
+        </div>
+        <div class="feature">
+          <h4>Live timeline</h4>
+          <p>Reasoning, plans, tool calls, and outputs appear as they happen, then collapse into a summary.</p>
+        </div>
+        <div class="feature">
+          <h4>Approvals</h4>
+          <p>In-card approve/deny for sensitive tools, with exact operation, target, parameters, and impact.</p>
+        </div>
+        <div class="feature">
+          <h4>Composer extras</h4>
+          <p><code>/skill</code> picker, text and image attachments, drag and drop, stop, and message editing.</p>
+        </div>
+        <div class="feature">
+          <h4>Session drawer</h4>
+          <p>Context/token estimates, active skills, and saved memories for the current conversation.</p>
+        </div>
+        <div class="feature">
+          <h4>Settings</h4>
+          <p>Provider URL, API key, model discovery, permission modes, profile, and password.</p>
+        </div>
+      </div>
+
+      <h2 id="run">Run the dashboard</h2>
+      <pre><code class="language-bash"># default: http://127.0.0.1:3940, opens your browser
+mindchan dashboard
+
+# choose a port / keep the browser closed
+mindchan dashboard --port 4000 --no-open</code></pre>
+
+      <p>
+        The server always binds to <code>127.0.0.1</code> and only accepts
+        <code>127.0.0.1</code> or <code>localhost</code> as host headers. To
+        expose it on a network, put a properly secured reverse proxy in front of
+        it — do not change the bind address casually.
+      </p>
+
+      <h3>Reset local data</h3>
+      <pre><code class="language-bash">mindchan --reset</code></pre>
+      <p>
+        Deletes the dashboard SQLite database (plus WAL/SHM/journal files) after a
+        confirmation prompt, then recreates an empty one. Stop the dashboard
+        first.
+      </p>
+
+      <h2 id="first-run">First-run setup</h2>
+      <ol class="steps">
+        <li>
+          <strong>Create a local profile.</strong>
+          The first screen asks for a display name, a main objective (or a custom
+          one), and a password of at least 8 characters. The password gates the
+          local API; it is stored as a PBKDF2-SHA256 hash with 310,000 iterations.
+        </li>
+        <li>
+          <strong>Unlock the profile.</strong>
+          After a restart, enter the password to receive a 30-day
+          <code>HttpOnly</code>, <code>SameSite=Strict</code> session cookie.
+        </li>
+        <li>
+          <strong>Connect a provider.</strong>
+          Open <em>Settings → Model</em>. Enter an OpenAI-compatible base URL
+          (default <code>https://api.openai.com/v1</code>), an API key, and a
+          model such as <code>gpt-4o-mini</code>. The key is stored in the OS
+          credential store, not in SQLite.
+        </li>
+        <li>
+          <strong>Pick a default model.</strong>
+          Use <em>Fetch models</em> to query the provider, or type a model ID
+          directly. The default is saved in the local database.
+        </li>
+      </ol>
+
+      <div class="callout warn">
+        <span class="callout-icon">🔑</span>
+        <div>
+          <strong>Keyring required</strong>
+          <p>
+            Provider setup and startup both use the OS credential store
+            (service <code>mindchan-dashboard</code>, username
+            <code>default</code>). If it is unavailable, saving the provider
+            returns a <code>503</code> with the keyring error instead of silently
+            storing the key in the database.
+          </p>
+        </div>
+      </div>
+
+      <p>MCP servers are separate from provider setup:</p>
+      <pre><code class="language-bash">mindchan mcp .\filesystem.json
+mindchan mcp-list .\servers.json</code></pre>
+      <p>
+        They are installed to <code>~/.mindchan/mcp_servers</code> and connected
+        when the dashboard starts. Restart the server after importing.
+      </p>
+
+      <h2 id="ui">Interface tour</h2>
+      <h3>Conversation list</h3>
+      <p>
+        The left sidebar lists chats ordered by recent activity. New conversations
+        start with the model shown in the header. Each row can be renamed or
+        deleted; deleting removes its stored messages.
+      </p>
+
+      <h3>Composer</h3>
+      <ul>
+        <li><strong>Send:</strong> <span class="kbd">Enter</span>; <span class="kbd">Shift</span> + <span class="kbd">Enter</span> adds a newline.</li>
+        <li><strong>Attachments:</strong> the paperclip accepts up to 8 files, 4 MB each and 12 MB total. Text files include <code>.txt</code>, <code>.md</code>, <code>.csv</code>, <code>.json</code>, <code>.py</code>, <code>.js</code>, and similar; images include PNG, JPEG, WebP, and GIF. Drag and drop works too.</li>
+        <li><strong>Skills:</strong> type <code>/skill</code> to open the picker, or <code>/skill name</code> to select directly. Up to 10 skills per message. The skill's instructions are injected for that run.</li>
+        <li><strong>Stop:</strong> cancels the active run, persists the partial answer, and emits a “Response stopped” step.</li>
+      </ul>
+
+      <h3>Timeline</h3>
+      <p>
+        While the agent works, the response area shows a live timeline. Reasoning
+        text and tool steps stream in, active steps expand, and completed steps
+        collapse. The final summary reads like “Thought for 4s” or “Worked for
+        12s”. Errors mark the timeline and surface a message.
+      </p>
+
+      <h3>Approval cards</h3>
+      <p>
+        When a tool needs a decision, the run pauses and an approval card appears
+        with the operation, risk, target, arguments, impact, and expiry. Approve
+        or deny to resolve the run. An unanswered approval blocks that run until
+        it expires or you stop it.
+      </p>
+
+      <h3>Session drawer</h3>
+      <p>
+        Toggle the drawer from the header to see a token/context estimate for the
+        current conversation, the skills used, and saved memories. Memory deletion
+        is available there when the store supports memories.
+      </p>
+
+      <h3>Settings</h3>
+      <ul>
+        <li><strong>General</strong> — permission mode (<em>Auto</em>/<em>Manual</em>) and medium-risk database policy (<em>Ask every time</em>/<em>Auto</em>).</li>
+        <li><strong>Model</strong> — provider URL, API key, default model, model discovery, connection status.</li>
+        <li><strong>Account</strong> — profile fields, password change, logout.</li>
+        <li><strong>Appearance</strong> — light, dark, or system; the choice is stored in <code>localStorage["mindchan-theme"]</code>.</li>
+      </ul>
+
+      <h2 id="architecture">How it works</h2>
+      <div class="arch" role="img" aria-label="Browser talks to FastAPI over REST and server-sent events; FastAPI runs MindchanClient and stores chats in SQLite.">
+        <div class="arch-row">
+          <div class="arch-box"><strong>Browser</strong><span>index.html · app.js</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>FastAPI</strong><span>/api/* · /static/*</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>MindchanClient</strong><span>agent run</span></div>
+        </div>
+        <div class="arch-label">SSE events · approval decisions · SQLite history</div>
+      </div>
+
+      <ul>
+        <li><code>create_app()</code> opens <code>SQLiteStore</code>, loads the saved provider, reads the API key from the keyring, and starts MCP servers in a lifespan hook.</li>
+        <li><code>POST /api/chat</code> saves the user message, creates an <code>_ActiveChatRun</code>, and returns <code>text/event-stream</code>.</li>
+        <li>The run is produced in a background task so multiple subscribers and reconnects can follow the same output.</li>
+        <li>Completed runs are kept in a small replay cache; <code>GET /api/chats/{id}/run</code> returns snapshots with cursors for workflow events, partial text, reasoning, and pending approvals.</li>
+        <li><code>POST /api/chats/{id}/stop</code> cancels the task and persists any partial answer.</li>
+      </ul>
+
+      <h2 id="protocol">Streaming protocol</h2>
+      <p>
+        Every event is a single SSE frame with a JSON payload:
+        <code>data: {"type": ...}</code> followed by a blank line. There is no
+        initial handshake event.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Type</th><th>Payload</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>delta</code></td><td><code>{text}</code></td><td>A chunk of the visible answer.</td></tr>
+            <tr><td><code>reasoning</code></td><td><code>{text}</code></td><td>A chunk of reasoning, separate from the answer.</td></tr>
+            <tr><td><code>workflow</code></td><td><code>{state, title, detail?, tool?, skill?}</code></td><td>A timeline step. <code>state</code> is <code>active</code>, <code>complete</code>, or <code>error</code>.</td></tr>
+            <tr><td><code>approval_required</code></td><td><code>{approval}</code></td><td>Pause for a decision. The approval object mirrors the SDK request.</td></tr>
+            <tr><td><code>markdown</code></td><td><code>{html}</code></td><td>Sanitized final HTML for the whole answer.</td></tr>
+            <tr><td><code>done</code></td><td><code>{context, usage}</code></td><td>Token/context summary; ends the run successfully.</td></tr>
+            <tr><td><code>error</code></td><td><code>{message}</code></td><td>The run failed; the message is safe to display.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Reading the stream from JavaScript</h3>
+      <pre><code class="language-javascript">async function streamChat(message) {
+  const response = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      session_id: "demo",
+      message,
+      model: "gpt-4o-mini",
+    }),
+  });
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const output = document.getElementById("answer");
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (!frame.startsWith("data: ")) continue;
+
+      const event = JSON.parse(frame.slice(6));
+      if (event.type === "delta") output.textContent += event.text;
+      if (event.type === "markdown") output.innerHTML = event.html;
+      if (event.type === "done") return;
+    }
+  }
+}</code></pre>
+
+      <div class="callout">
+        <span class="callout-icon">ℹ️</span>
+        <div>
+          <strong>Session cookie required</strong>
+          <p>
+            The example assumes the browser already holds the unlocked-profile
+            cookie. The dashboard's own <code>fetch</code> helper sends it
+            automatically.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="api">HTTP API</h2>
+      <p>
+        All <code>/api/*</code> routes except <code>/api/status</code> and
+        <code>/api/auth/*</code> require an unlocked profile session cookie.
+      </p>
+
+      <h3>Status, profile, and provider</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Route</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/status</span></td><td>Configured state, model, provider URL, permission modes, profile/auth flags.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/auth/create</span></td><td>Create the local profile and password.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/auth/login</span></td><td>Unlock with the profile password.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/auth/logout</span></td><td>Invalidate the current session cookie.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/profile</span></td><td>Read the local profile.</td></tr>
+            <tr><td><span class="endpoint"><span class="method put">PUT</span>/api/profile</span></td><td>Update profile fields.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/profile/password</span></td><td>Change the password.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/configure</span></td><td>Save provider URL/key/model and create the client.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/model</span></td><td>Change the default model without re-entering the key.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/models</span></td><td>List provider models and known context windows.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/permission</span></td><td>Set permission mode and/or medium-risk policy.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Chats, runs, and approvals</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Route</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/chats</span></td><td>List conversations with active-run state.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/chats/{id}/messages</span></td><td>Stored messages plus rendered HTML.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/chat</span></td><td>Start a run; returns an SSE stream.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/chats/{id}/run</span></td><td>Snapshot of the active or recently completed run (cursors + pending approvals).</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/chats/{id}/approvals/{approval_id}</span></td><td>Approve or deny a pending tool call.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/chats/{id}/stop</span></td><td>Cancel the active run.</td></tr>
+            <tr><td><span class="endpoint"><span class="method delete">DELETE</span>/api/chats/{id}</span></td><td>Delete a conversation and its messages.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/chats/{id}/context</span></td><td>Context/token usage estimate for the conversation.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Skills, memories, and files</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Route</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/skills</span></td><td>Available skills and descriptions.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/api/memories</span></td><td>Recent saved memories for the dashboard user.</td></tr>
+            <tr><td><span class="endpoint"><span class="method delete">DELETE</span>/api/memories/{memory_id}</span></td><td>Delete one memory.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/markdown</span></td><td>Render and sanitize markdown to HTML.</td></tr>
+            <tr><td><span class="endpoint"><span class="method post">POST</span>/api/files/action</span></td><td>Open, reveal, or open-with a workspace file on the host.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/</span></td><td>Serve the single-page app.</td></tr>
+            <tr><td><span class="endpoint"><span class="method get">GET</span>/static/*</span></td><td>Serve <code>index.html</code> assets, images, CSS, and JS.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="data">Data and config</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>What</th><th>Default</th><th>Override</th></tr></thead>
+          <tbody>
+            <tr><td>Dashboard database</td><td><code>~/.mindchan/dashboard.sqlite3</code></td><td><code>MINDCHAN_DASHBOARD_DB</code></td></tr>
+            <tr><td>MCP configs</td><td><code>~/.mindchan/mcp_servers/*.json</code></td><td><code>MINDCHAN_MCP_CONFIG_DIR</code></td></tr>
+            <tr><td>Workspace</td><td>current directory</td><td><code>MINDCHAN_WORKSPACE</code></td></tr>
+            <tr><td>Managed databases</td><td><code>&lt;workspace&gt;/.cache/mindchan/workspace/</code></td><td><code>MINDCHAN_WORKSPACE_DB_ROOT</code> (must stay inside the workspace)</td></tr>
+            <tr><td>API key</td><td>OS keyring, service <code>mindchan-dashboard</code></td><td>—</td></tr>
+            <tr><td>Approval timeout</td><td>300 seconds</td><td><code>MINDCHAN_APPROVAL_TIMEOUT</code></td></tr>
+            <tr><td>Bulk approval threshold</td><td>100 rows</td><td><code>MINDCHAN_DB_BULK_THRESHOLD</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>The dashboard SQLite file also holds agent sessions and memories, because it is passed to <code>MindchanClient</code> as its <code>SQLiteStore</code>.</p>
+
+      <h2 id="security">Security model</h2>
+      <ul>
+        <li><strong>Localhost binding.</strong> Uvicorn binds <code>127.0.0.1</code>; <code>TrustedHostMiddleware</code> allows only <code>127.0.0.1</code> and <code>localhost</code>.</li>
+        <li><strong>Profile gate.</strong> A local password protects all API routes except status and auth. Sessions last 30 days and are server-side, <code>HttpOnly</code>, <code>SameSite=Strict</code>, and marked secure when served over HTTPS.</li>
+        <li><strong>Credentials.</strong> The provider API key lives in the OS credential store. The database keeps only the base URL, model, and settings.</li>
+        <li><strong>Tool approvals.</strong> Approval is enforced in the execution layer. High and critical actions always require an interactive decision; medium-risk database writes follow the configured policy.</li>
+        <li><strong>Markdown.</strong> Rendered HTML is sanitized with bleach before it reaches the browser.</li>
+        <li><strong>File actions.</strong> Paths are resolved through the workspace policy before the OS is asked to open anything.</li>
+      </ul>
+
+      <div class="callout danger">
+        <span class="callout-icon">⚠️</span>
+        <div>
+          <strong>Local trust, not a sandbox</strong>
+          <p>
+            Agents, shell commands, Python tasks, and MCP servers run as your
+            user. The dashboard reduces accidental risk; it does not contain a
+            malicious agent or untrusted code. Keep it on a machine you control.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="customize">Customizing</h2>
+      <p>
+        The frontend is intentionally plain: no framework, no bundler, no build
+        step. Edit the files under <code>mindchan/dashboard/</code> and restart
+        the server.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>File</th><th>What to change</th></tr></thead>
+          <tbody>
+            <tr><td><code>index.html</code></td><td>Markup, copy, settings forms, inline SVG icons.</td></tr>
+            <tr><td><code>app.css</code></td><td>Theme tokens and layout. Light/dark values live under <code>:root[data-theme="light"]</code> and <code>:root[data-theme="dark"]</code>.</td></tr>
+            <tr><td><code>app.js</code></td><td>State, fetch/SSE handling, timeline rendering, pickers, settings.</td></tr>
+            <tr><td><code>brand-logo.png</code>, <code>favicon.png</code></td><td>Branding assets served from <code>/static/</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>Useful theme tokens include <code>--bg</code>, <code>--surface</code>, <code>--text</code>, <code>--accent</code>, <code>--line</code>, <code>--sidebar</code>, and <code>--drawer-width</code>. The app stores the theme preference as <code>light</code>, <code>dark</code>, or <code>system</code>.</p>
+
+      <h3>Changing the packaging</h3>
+      <p>
+        <code>pyproject.toml</code> includes <code>dashboard/*.html</code>,
+        <code>*.css</code>, <code>*.js</code>, images, and prompt markdown as
+        package data. If you add a new file type or subdirectory, update
+        <code>[tool.setuptools.package-data]</code> and rebuild the wheel.
+      </p>
+
+      <h2 id="troubleshoot">Troubleshooting</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Symptom</th><th>Check</th></tr></thead>
+          <tbody>
+            <tr><td>Port already in use</td><td>Run with <code>--port 4000</code> or stop the other process.</td></tr>
+            <tr><td>“Configure an LLM connection first”</td><td>Open <em>Settings → Model</em> and save a provider.</td></tr>
+            <tr><td>Keyring error on save/startup</td><td>Unlock or install your OS credential store; Mindchan will not fall back to plaintext.</td></tr>
+            <tr><td>401 “Unlock your Mindchan profile”</td><td>Log in again; the cookie expired or the server restarted.</td></tr>
+            <tr><td>No models listed</td><td>Verify the base URL, key, and network. Some providers require a full <code>/v1</code> path.</td></tr>
+            <tr><td>Run stuck on approval</td><td>Decide in the card, or press Stop. High-risk requests never execute without a decision.</td></tr>
+            <tr><td>MCP tools missing</td><td>Check JSON validity, duplicate names, and <code>enabled</code>; restart after import.</td></tr>
+            <tr><td>Browser tool unavailable</td><td>Install the extra: <code>pip install ".[browser]"</code> and <code>playwright install chromium</code>.</td></tr>
+            <tr><td>Need a clean slate</td><td>Stop the server and run <code>mindchan --reset</code>.</td></tr>
+            <tr><td>Windows socket noise on shutdown</td><td>Expected <code>WinError 10054</code> disconnects are ignored; other loop errors still print.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout tip">
+        <span class="callout-icon">➡️</span>
+        <div>
+          <strong>Building your own UI?</strong>
+          <p>
+            Use the <a href="sdk.html">SDK</a> directly and reuse the event shapes
+            above if you want the same streaming experience without the dashboard.
+          </p>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Mindchan Frontend docs · FastAPI + vanilla JS · MIT</span>
+      <span>
+        <a href="index.html">Home</a> ·
+        <a href="sdk.html">SDK</a> ·
+        <a href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>

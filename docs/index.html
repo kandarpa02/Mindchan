@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mindchan Docs — Agent SDK and local chat UI</title>
+  <meta name="description" content="Mindchan is a low-level agent SDK built on openai-agents, plus a ready-to-run localhost chat dashboard.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/mark.svg" alt="">
+        Mindchan <small>docs</small>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html" aria-current="page">Home</a>
+        <a href="sdk.html">SDK</a>
+        <a href="frontend.html">Frontend</a>
+        <a class="optional" href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+        <button class="icon-button" id="tocToggle" type="button" aria-label="Toggle contents" aria-expanded="false">☰</button>
+        <button class="icon-button" id="themeToggle" type="button" aria-label="Toggle theme">☾</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="layout" id="main">
+    <nav class="toc" aria-label="On this page">
+      <div class="toc-title">On this page</div>
+      <ol>
+        <li><a href="#two-ways">Two ways to use it</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#install">Install</a></li>
+        <li><a href="#capabilities">Capabilities</a></li>
+        <li><a href="#next">Where to go next</a></li>
+      </ol>
+    </nav>
+
+    <div class="content">
+      <section class="hero">
+        <div class="eyebrow">Mindchan · v0.1.0</div>
+        <h1>An agent runtime you can embed.<br>A chat UI you can just run.</h1>
+        <p class="lede">
+          Mindchan gives you a small, explicit SDK for tool-using agents and a
+          localhost dashboard for talking to them. Same client, same tools, same
+          approvals — pick whichever surface fits the job.
+        </p>
+        <div class="badges">
+          <span class="badge"><strong>Python</strong> 3.11+</span>
+          <span class="badge"><strong>openai-agents</strong> runtime</span>
+          <span class="badge"><strong>FastAPI</strong> dashboard</span>
+          <span class="badge"><strong>SQLite</strong> sessions</span>
+          <span class="badge"><strong>MIT</strong> licensed</span>
+        </div>
+        <div class="hero-actions">
+          <a class="btn primary" href="sdk.html">Read the SDK guide <span class="arrow">→</span></a>
+          <a class="btn" href="frontend.html">Explore the frontend <span class="arrow">→</span></a>
+        </div>
+      </section>
+
+      <h2 id="two-ways">Two ways to use it</h2>
+      <div class="card-grid">
+        <a class="card" href="sdk.html">
+          <div class="card-kicker">Library</div>
+          <h3>Mindchan SDK</h3>
+          <p>
+            Import <code>MindchanClient</code>, bring your own tools and storage,
+            and drive streaming agent runs from any async Python project. No
+            dashboard required.
+          </p>
+        </a>
+        <a class="card" href="frontend.html">
+          <div class="card-kicker">Application</div>
+          <h3>Mindchan Frontend</h3>
+          <p>
+            A local FastAPI + vanilla JS chat app: streamed responses, tool
+            timelines, human approvals, attachments, skills, memories, and an
+            OS-keyring-backed provider setup.
+          </p>
+        </a>
+      </div>
+
+      <h2 id="architecture">Architecture</h2>
+      <p>
+        Both surfaces are thin shells over the same execution layer. The SDK owns
+        the agent run; the dashboard adds persistence, authentication, and a
+        browser UI on top of it.
+      </p>
+
+      <div class="arch" role="img" aria-label="Mindchan architecture: your app or browser talks to MindchanClient, which runs openai-agents with tools, storage, and MCP.">
+        <div class="arch-row">
+          <div class="arch-box"><strong>Your Python app</strong><span>lead gen, ops bots, scripts</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>MindchanClient</strong><span>instructions · tools · storage</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>Runner + Agent</strong><span>openai-agents</span></div>
+        </div>
+        <div class="arch-label">tools · approvals · MCP · SQLite</div>
+        <div class="arch-row">
+          <div class="arch-box"><strong>Browser</strong><span>dashboard SPA</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>FastAPI</strong><span>SSE + REST + auth</span></div>
+          <div class="arch-arrow">↔</div>
+          <div class="arch-box"><strong>MindchanClient</strong><span>same run loop</span></div>
+        </div>
+      </div>
+
+      <h2 id="install">Install</h2>
+      <p>Mindchan is a Python package. The base install covers the SDK and the dashboard. Playwright is optional.</p>
+      <pre><code class="language-bash"># from a checkout or source archive
+pip install .
+
+# optional: browser automation tool
+pip install ".[browser]"
+playwright install chromium</code></pre>
+
+      <p>Then either embed the client:</p>
+      <pre><code class="language-python">import asyncio
+
+from mindchan import MindchanClient, SQLiteStore
+
+async def main():
+    async with MindchanClient(
+        api_key="sk-...",  # or set MINDCHAN_API_KEY
+        memory=SQLiteStore("./.mindchan/sessions.sqlite3"),
+    ) as client:
+        print(await client.chat("gpt-4o-mini", "Summarize this repo in five bullets."))
+
+asyncio.run(main())</code></pre>
+
+      <p>…or start the local chat UI:</p>
+      <pre><code class="language-bash">mindchan dashboard</code></pre>
+
+      <h2 id="capabilities">Capabilities</h2>
+      <div class="feature-grid">
+        <div class="feature">
+          <h4>Tool-using by default</h4>
+          <p>Files, shell, web search and fetch, optional Playwright browser, Python tasks, todos, and skills.</p>
+        </div>
+        <div class="feature">
+          <h4>Human-in-the-loop</h4>
+          <p>Auto or manual permission modes, a medium-risk policy, and approval requests bound to exact parameters.</p>
+        </div>
+        <div class="feature">
+          <h4>Bring your own tools</h4>
+          <p><code>create_tool</code> wraps a Pydantic schema and async handler, with optional approval, risk, and target metadata.</p>
+        </div>
+        <div class="feature">
+          <h4>Storage you choose</h4>
+          <p>In-memory sessions for tests, SQLite for persistence, or your own <code>StorageProvider</code> implementation.</p>
+        </div>
+        <div class="feature">
+          <h4>MCP ready</h4>
+          <p>Load stdio MCP servers from JSON, expose their tools to the agent, and close them with the client.</p>
+        </div>
+        <div class="feature">
+          <h4>Managed databases</h4>
+          <p>An agent-facing <code>manage_database</code> tool with structured operations, backups, and approval gates.</p>
+        </div>
+        <div class="feature">
+          <h4>Streaming everywhere</h4>
+          <p>Consume <code>RunResultStreaming</code> directly, or subscribe to the dashboard's JSON event stream.</p>
+        </div>
+        <div class="feature">
+          <h4>Local first</h4>
+          <p>Dashboard binds to <code>127.0.0.1</code>, keeps API keys in the OS keyring, and stores data in SQLite.</p>
+        </div>
+        <div class="feature">
+          <h4>Small public surface</h4>
+          <p>One client, one tool factory, one storage factory, and a handful of re-exported tool builders.</p>
+        </div>
+      </div>
+
+      <h2 id="next">Where to go next</h2>
+      <div class="card-grid">
+        <a class="card" href="sdk.html#quickstart">
+          <h3>SDK quickstart</h3>
+          <p>Create a client, run a turn, stream events, add a custom tool, and persist sessions.</p>
+        </a>
+        <a class="card" href="frontend.html#run">
+          <h3>Run the dashboard</h3>
+          <p>Start the server, create your local profile, connect a provider, and tour the UI.</p>
+        </a>
+      </div>
+
+      <div class="callout tip">
+        <span class="callout-icon">💡</span>
+        <div>
+          <strong>Choosing a surface</strong>
+          <p>
+            Use the SDK when Mindchan is a component inside another agent or
+            service. Use the dashboard when you want a working local assistant
+            with approvals and history today. The dashboard itself uses the SDK,
+            so behavior stays aligned.
+          </p>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Mindchan docs · MIT licensed · built for localhost first.</span>
+      <span>
+        <a href="sdk.html">SDK</a> ·
+        <a href="frontend.html">Frontend</a> ·
+        <a href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>

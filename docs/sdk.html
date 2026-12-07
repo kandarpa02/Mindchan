@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mindchan SDK — embed a tool-using agent</title>
+  <meta name="description" content="Mindchan SDK guide: client setup, streaming, storage, tools, approvals, MCP, and complete Python examples.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/mark.svg" alt="">
+        Mindchan <small>docs</small>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a href="sdk.html" aria-current="page">SDK</a>
+        <a href="frontend.html">Frontend</a>
+        <a class="optional" href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+        <button class="icon-button" id="tocToggle" type="button" aria-label="Toggle contents" aria-expanded="false">☰</button>
+        <button class="icon-button" id="themeToggle" type="button" aria-label="Toggle theme">☾</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="layout" id="main">
+    <nav class="toc" aria-label="On this page">
+      <div class="toc-title">SDK guide</div>
+      <ol>
+        <li><a href="#quickstart">Quickstart</a></li>
+        <li><a href="#how-it-works">How a run works</a></li>
+        <li><a href="#client">Client reference</a></li>
+        <li><a href="#turns">Turns and streaming</a></li>
+        <li><a href="#storage">Storage</a></li>
+        <li><a href="#tools">Tools</a></li>
+        <li><a href="#approvals">Approvals</a></li>
+        <li><a href="#mcp">MCP servers</a></li>
+        <li><a href="#recipes">Recipes</a></li>
+        <li><a href="#reference">API reference</a></li>
+        <li><a href="#notes">Notes and limits</a></li>
+      </ol>
+    </nav>
+
+    <div class="content">
+      <div class="eyebrow">Mindchan SDK</div>
+      <h1>Embed a tool-using agent</h1>
+      <p class="lede">
+        <code>MindchanClient</code> is a small async façade over
+        <code>openai-agents</code>. It wires up instructions, storage, built-in
+        tools, optional MCP servers, and an approval policy. You keep control of
+        the event loop, the tools, and the data.
+      </p>
+
+      <div class="badges">
+        <span class="badge"><strong>Python</strong> 3.11+</span>
+        <span class="badge"><strong>Async</strong> first</span>
+        <span class="badge"><strong>Storage</strong> pluggable</span>
+        <span class="badge"><strong>Tools</strong> typed with Pydantic</span>
+      </div>
+
+      <h2 id="quickstart">Quickstart</h2>
+      <ol class="steps">
+        <li>
+          <strong>Install the package.</strong>
+          The base install includes the SDK, dashboard, web tools, and SQLite
+          storage. Playwright is a separate extra.
+          <pre><code class="language-bash">pip install .
+pip install ".[browser]"      # optional browser tool
+playwright install chromium   # only for the browser extra</code></pre>
+        </li>
+        <li>
+          <strong>Create a client.</strong>
+          Pass the key directly or use <code>MINDCHAN_API_KEY</code>.
+          <pre><code class="language-python">from mindchan import MindchanClient, SQLiteStore
+
+client = MindchanClient(
+    base_url="https://api.openai.com/v1",
+    api_key="sk-...",
+    memory=SQLiteStore("./.mindchan/sessions.sqlite3"),
+)</code></pre>
+        </li>
+        <li>
+          <strong>Run a turn.</strong>
+          <code>chat()</code> returns the final output. Use
+          <code>session_id</code> to keep history.
+          <pre><code class="language-python">import asyncio
+
+async def main():
+    try:
+        answer = await client.chat(
+            "gpt-4o-mini",
+            "Research two B2B SaaS companies in Kolkata and summarize them.",
+            session_id="research",
+            user_id="local",
+        )
+        print(answer)
+    finally:
+        await client.aclose()
+
+asyncio.run(main())</code></pre>
+        </li>
+      </ol>
+
+      <p>Or let the client manage cleanup for you:</p>
+      <pre><code class="language-python">async with MindchanClient(api_key="sk-...") as client:
+    print(await client.chat("gpt-4o-mini", "What can you do?"))</code></pre>
+
+      <div class="callout">
+        <span class="callout-icon">ℹ️</span>
+        <div>
+          <strong>Where do files live?</strong>
+          <p>
+            File and command tools work inside the Mindchan workspace
+            (<code>MINDCHAN_WORKSPACE</code>, default: the current directory).
+            Managed databases live under <code>.cache/mindchan/workspace/</code>
+            inside that directory.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="how-it-works">How a run works</h2>
+      <p>
+        <code>chat()</code> and <code>chat_box()</code> do the same setup; only
+        the consumption differs.
+      </p>
+      <ol>
+        <li>Load or create a session from <code>memory.get_session(...)</code>.</li>
+        <li>Wrap your OpenAI-compatible client in an <code>OpenAIChatCompletionsModel</code>.</li>
+        <li>Prepend relevant saved memories to the user message (when the store supports it).</li>
+        <li>
+          Build an <code>Agent</code> with the resolved instructions and tools:
+          built-ins, MCP tools, memory tools, and your <code>extra_tools</code>.
+        </li>
+        <li>Apply the approval scope, then call <code>Runner.run_streamed(...)</code>.</li>
+        <li>Stream events, or return the run result to the caller.</li>
+      </ol>
+
+      <p><code>chat()</code> additionally consumes the stream for you and returns <code>result.final_output</code>.</p>
+
+      <h2 id="client">Client reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Argument</th><th>Type</th><th>Default</th><th>What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>base_url</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Falls back to <code>MINDCHAN_BASE_URL</code>, then <code>https://api.openai.com/v1</code>.</td></tr>
+            <tr><td><code>api_key</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Falls back to <code>MINDCHAN_API_KEY</code>. Raises <code>ValueError</code> if neither is set.</td></tr>
+            <tr><td><code>memory</code></td><td><code>StorageProvider | None</code></td><td><code>InMemoryStore()</code></td><td>Session and memory storage. In-memory is not persistent.</td></tr>
+            <tr><td><code>mcp_manager</code></td><td><code>MCPManager | None</code></td><td><code>None</code></td><td>Supplies MCP tools. Call <code>await manager.start_all()</code> before the first run.</td></tr>
+            <tr><td><code>instructions</code></td><td><code>str | None</code></td><td><code>None</code></td><td>Client-wide system prompt. Replaces the built-in prompt when set.</td></tr>
+            <tr><td><code>extra_tools</code></td><td><code>Sequence[FunctionTool] | None</code></td><td><code>None</code></td><td>Appended after built-ins. Duplicate names raise <code>ValueError</code>.</td></tr>
+            <tr><td><code>enabled_tools</code></td><td><code>set[str] | None</code></td><td><code>None</code></td><td>If set, only these built-in names survive filtering.</td></tr>
+            <tr><td><code>disabled_tools</code></td><td><code>set[str]</code></td><td><code>set()</code></td><td>Built-in names to remove. Applied after <code>enabled_tools</code>.</td></tr>
+            <tr><td><code>approval_handler</code></td><td><code>ApprovalHandler | None</code></td><td><code>None</code></td><td>Async callback for interactive approvals.</td></tr>
+            <tr><td><code>permission_mode</code></td><td><code>"auto" | "manual"</code></td><td><code>"auto"</code></td><td>Auto runs tools without prompting.</td></tr>
+            <tr><td><code>medium_risk</code></td><td><code>"auto" | "manual"</code></td><td><code>"auto"</code></td><td>Policy for medium-risk database writes.</td></tr>
+            <tr><td><code>max_turns</code></td><td><code>int | None</code></td><td><code>20</code></td><td>Guardrail against runaway loops. <code>None</code> means unbounded.</td></tr>
+            <tr><td><code>verbose</code></td><td><code>bool</code></td><td><code>False</code></td><td>Prints streamed deltas and tool activity in <code>chat()</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>Instance attributes mirror the arguments, so you can adjust defaults between runs:</p>
+      <pre><code class="language-python">client.instructions = "You are a terse research assistant."
+client.disabled_tools = {"execute_command"}
+client.max_turns = 12</code></pre>
+
+      <h3>Methods</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Method</th><th>Returns</th><th>Use it when</th></tr></thead>
+          <tbody>
+            <tr><td><code>chat(model, message, ...)</code></td><td>Final output</td><td>You just want the answer.</td></tr>
+            <tr><td><code>chat_box(model, message, ...)</code></td><td><code>RunResultStreaming</code></td><td>You want the raw agent event stream.</td></tr>
+            <tr><td><code>create_agent(model, user_id, instructions=None)</code></td><td><code>Agent</code></td><td>You need the agent object for a custom runner setup.</td></tr>
+            <tr><td><code>list_models()</code></td><td><code>list[{id, context_window}]</code></td><td>You want provider model metadata.</td></tr>
+            <tr><td><code>get_models()</code></td><td><code>list[str]</code></td><td>You only need model IDs.</td></tr>
+            <tr><td><code>workspace_service(user_id)</code></td><td><code>WorkspaceDatabaseService</code></td><td>You need direct access to managed databases or approvals.</td></tr>
+            <tr><td><code>aclose()</code></td><td><code>None</code></td><td>Release MCP connections, storage, and the HTTP client.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="turns">Turns and streaming</h2>
+      <h3>Sessions and users</h3>
+      <p>
+        A <code>(user_id, session_id)</code> pair identifies a conversation.
+        Reusing the pair continues the history; changing either starts a new one.
+      </p>
+      <pre><code class="language-python">await client.chat("gpt-4o-mini", "My name is Ada.", session_id="one", user_id="alice")
+await client.chat("gpt-4o-mini", "What is my name?", session_id="one", user_id="alice")
+# -> "Ada"
+
+await client.chat("gpt-4o-mini", "What is my name?", session_id="two", user_id="alice")
+# -> no history from session "one"</code></pre>
+
+      <h3>Per-call instructions and turn limits</h3>
+      <pre><code class="language-python">answer = await client.chat(
+    "gpt-4o-mini",
+    "List three risks.",
+    instructions="Answer as a terse auditor. No preamble.",
+    max_turns=6,
+)</code></pre>
+      <p>
+        Precedence for instructions is: per-call argument → client
+        <code>instructions</code> → the built-in prompt assembled from
+        <code>SOUL.md</code>, <code>AGENT.md</code>, <code>TOOLS.md</code>, the
+        skills catalog, and profile hints.
+      </p>
+
+      <h3>Consume the raw stream</h3>
+      <p>
+        <code>chat_box()</code> returns the streaming result. Iterate
+        <code>stream_events()</code> yourself, then read
+        <code>final_output</code>.
+      </p>
+      <pre><code class="language-python">from openai.types.responses import ResponseTextDeltaEvent
+
+result = await client.chat_box("gpt-4o-mini", "Explain MCP briefly.")
+text = []
+
+async for event in result.stream_events():
+    if event.type == "raw_response_event" and isinstance(event.data, ResponseTextDeltaEvent):
+        text.append(event.data.delta)
+        print(event.data.delta, end="", flush=True)
+    elif event.type == "run_item_stream_event" and event.item.type == "tool_call_item":
+        print(f"\n[tool] {event.item.raw_item.name}")
+
+print("\n\nFinal:", result.final_output)</code></pre>
+
+      <div class="callout">
+        <span class="callout-icon">ℹ️</span>
+        <div>
+          <strong>Approval scope follows the call</strong>
+          <p>
+            <code>MindchanClient</code> applies its permission settings around
+            <code>Runner.run_streamed(...)</code>. If an outer scope already set a
+            mode (the dashboard does), that outer setting wins.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="storage">Storage</h2>
+      <p>
+        Storage is a single abstract method: return an <code>agents.Session</code>
+        for a conversation. Mindchan ships two implementations and a factory.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Import</th><th>Behavior</th><th>Best for</th></tr></thead>
+          <tbody>
+            <tr><td><code>InMemoryStore()</code></td><td>Process-local sessions and no memory API.</td><td>Tests, throwaway runs.</td></tr>
+            <tr><td><code>SQLiteStore(path)</code></td><td>Persistent agent sessions, dashboard chat tables, and memories in one file.</td><td>Services, the dashboard, long-lived assistants.</td></tr>
+            <tr><td><code>create_storage(path=None)</code></td><td>Returns <code>InMemoryStore</code> for <code>None</code>, otherwise <code>SQLiteStore(path)</code>.</td><td>Config-driven factories.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <pre><code class="language-python">from mindchan import InMemoryStore, SQLiteStore, create_storage
+
+store = create_storage("./.mindchan/sessions.sqlite3")
+
+client = MindchanClient(
+    api_key="sk-...",
+    memory=store,
+)
+
+# ... run turns ...
+
+await client.aclose()   # closes SQLite sessions and the HTTP client</code></pre>
+
+      <h3>Custom storage provider</h3>
+      <pre><code class="language-python">from agents import Session
+from mindchan import StorageProvider
+
+
+class RedisStore(StorageProvider):
+    def get_session(
+        self,
+        session_id: str,
+        user_id: str,
+        workspace_id: str | None = None,
+    ) -> Session:
+        # Return any agents.Session-compatible object. InMemorySession is a
+        # minimal reference implementation you can adapt.
+        raise NotImplementedError</code></pre>
+
+      <p>
+        <code>build_memory_tools(store, user_id)</code> adds
+        <code>save_memory</code>, <code>search_memories</code>, and
+        <code>delete_memory</code> only when the store implements all three
+        methods. <code>SQLiteStore</code> does; <code>InMemoryStore</code> does not.
+      </p>
+
+      <h2 id="tools">Tools</h2>
+      <p>
+        Every built-in tool is available through <code>mindchan.tools</code>.
+        The client assembles them per run and then applies your filters.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Export</th><th>Kind</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td><code>get_system_tools()</code></td><td>List factory</td><td>Files, commands, Python tasks, processes, todos.</td></tr>
+            <tr><td><code>get_web_tools()</code></td><td>List factory</td><td><code>web</code> and <code>browser</code>; Playwright is lazily imported.</td></tr>
+            <tr><td><code>todo_write</code></td><td>Tool instance</td><td>Session-scoped task list.</td></tr>
+            <tr><td><code>load_skill_tool</code></td><td>Tool instance</td><td>Loads a skill's instructions on demand.</td></tr>
+            <tr><td><code>build_memory_tools(memory, user_id)</code></td><td>List factory</td><td>Empty unless the store supports memories.</td></tr>
+            <tr><td><code>build_manage_database_tool(service)</code></td><td>Tool factory</td><td>Structured SQLite operations with approvals and backups.</td></tr>
+            <tr><td><code>build_request_approval_tool(service)</code></td><td>Tool factory</td><td>Creates a one-time approval token for a later operation.</td></tr>
+            <tr><td><code>create_tool(...)</code></td><td>Tool factory</td><td>Wraps a Pydantic model and async handler.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Write a custom tool</h3>
+      <pre><code class="language-python">from pydantic import BaseModel, Field
+from mindchan import create_tool
+
+class LookupArgs(BaseModel):
+    company: str = Field(min_length=1, max_length=200)
+    country: str = Field(default="IN", max_length=2)
+
+async def lookup_company(args: LookupArgs):
+    # Call your CRM, scraper, or internal API here.
+    return {
+        "company": args.company,
+        "country": args.country,
+        "employees": 42,
+        "source": "crm",
+    }
+
+lookup_tool = create_tool(
+    "lookup_company",
+    "Look up a company by name and country.",
+    LookupArgs,
+    lookup_company,
+)</code></pre>
+
+      <p>The full factory signature is:</p>
+      <pre><code class="language-python">create_tool(
+    name: str,
+    description: str,
+    schema: type[BaseModel],
+    handler: Callable[[BaseModel], Awaitable[Any]],
+    output_schema: dict[str, Any] | None = None,
+    requires_approval: bool | Callable[[BaseModel], bool] = False,
+    *,
+    risk: Literal["low", "medium", "high", "critical"] = "low",
+    target: str | Callable[[BaseModel], str] = "",
+) -> FunctionTool</code></pre>
+
+      <p>
+        <code>risk</code> and <code>target</code> are forwarded to the interactive
+        approval request. <code>target</code> can be a callable when the target
+        depends on the arguments.
+      </p>
+
+      <h3>Append and filter</h3>
+      <pre><code class="language-python">client = MindchanClient(
+    api_key="sk-...",
+    extra_tools=[lookup_tool],
+    enabled_tools={"web", "read_file"},   # filters built-ins only
+    disabled_tools={"execute_command"},
+)</code></pre>
+      <div class="callout warn">
+        <span class="callout-icon">⚠️</span>
+        <div>
+          <strong>Names must be unique</strong>
+          <p>
+            <code>extra_tools</code> cannot reuse a built-in name. The client
+            raises <code>ValueError</code> at agent-build time rather than letting
+            the model see two tools with the same name.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="approvals">Approvals</h2>
+      <p>
+        Approvals are enforced at execution time, not by prompt text. Three
+        settings interact:
+      </p>
+      <ul>
+        <li><strong><code>permission_mode</code></strong> — <code>auto</code> lets ordinary tools run; <code>manual</code> asks first.</li>
+        <li><strong><code>medium_risk</code></strong> — controls medium-risk database writes.</li>
+        <li><strong>Tool-level <code>requires_approval</code></strong> — marks a specific tool as sensitive regardless of mode.</li>
+      </ul>
+
+      <h3>Handle an approval</h3>
+      <pre><code class="language-python">async def approve(request):
+    print("operation:", request.operation)
+    print("risk:", request.risk)
+    print("target:", request.target)
+    print("parameters:", request.parameters)
+    print("impact:", request.impact)
+    # Return True to allow, False to deny.
+    return True
+
+client = MindchanClient(
+    api_key="sk-...",
+    permission_mode="manual",
+    medium_risk="manual",
+    approval_handler=approve,
+)</code></pre>
+
+      <p>
+        A handler may also accept the legacy three-argument form
+        <code>(operation, parameters, impact)</code>. Mindchan inspects the
+        signature and calls it accordingly.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Request field</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>id</code></td><td>Unique approval ID.</td></tr>
+            <tr><td><code>operation</code></td><td>Tool or operation name.</td></tr>
+            <tr><td><code>target</code></td><td>Exact resource the operation will touch.</td></tr>
+            <tr><td><code>parameters</code></td><td>Canonical arguments bound to the decision.</td></tr>
+            <tr><td><code>parameters_hash</code></td><td>Hash used to reject changed parameters.</td></tr>
+            <tr><td><code>risk</code></td><td><code>low</code>, <code>medium</code>, <code>high</code>, or <code>critical</code>.</td></tr>
+            <tr><td><code>impact</code></td><td>Human-readable consequences.</td></tr>
+            <tr><td><code>created_at</code>, <code>expires_at</code></td><td>ISO timestamps; handlers and the approval manager may deny expired requests.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Approval-gated custom tool</h3>
+      <pre><code class="language-python">from pydantic import BaseModel
+
+class LeadArgs(BaseModel):
+    company: str
+    contact: str
+
+async def save_lead(args: LeadArgs):
+    return {"saved": args.company}
+
+save_lead_tool = create_tool(
+    "save_lead",
+    "Save a qualified lead to the CRM.",
+    LeadArgs,
+    save_lead,
+    requires_approval=True,
+    risk="medium",
+    target="crm://leads",
+)
+
+client.extra_tools.append(save_lead_tool)</code></pre>
+
+      <div class="callout danger">
+        <span class="callout-icon">🔒</span>
+        <div>
+          <strong>High risk fails closed</strong>
+          <p>
+            High and critical operations require an interactive decision even in
+            <code>auto</code> mode. With no handler available they raise and do
+            not execute. Always provide a handler in production.
+          </p>
+        </div>
+      </div>
+
+      <h2 id="mcp">MCP servers</h2>
+      <p>
+        MCP servers are stdio subprocesses declared as JSON. The dashboard CLI
+        installs configs into <code>~/.mindchan/mcp_servers</code> (or
+        <code>MINDCHAN_MCP_CONFIG_DIR</code>).
+      </p>
+      <pre><code class="language-json">{
+  "name": "filesystem",
+  "command": "npx",
+  "args": [
+    "-y",
+    "@modelcontextprotocol/server-filesystem",
+    "./workspace"
+  ],
+  "env": {
+    "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+  },
+  "enabled": true,
+  "timeout": 30
+}</code></pre>
+      <pre><code class="language-bash">mindchan mcp .\filesystem.json
+mindchan mcp-list .\servers.json   # array or {"servers": [...]}</code></pre>
+
+      <p>In the SDK, start the manager before the first run:</p>
+      <pre><code class="language-python">from mindchan.mcp import MCPManager
+
+manager = MCPManager()               # reads ~/.mindchan/mcp_servers
+await manager.start_all()            # connect and collect tools
+
+client = MindchanClient(
+    api_key="sk-...",
+    mcp_manager=manager,
+)
+
+try:
+    print(await client.chat("gpt-4o-mini", "List the files in the workspace."))
+finally:
+    await client.aclose()            # stops MCP servers too</code></pre>
+
+      <p>
+        <code>manager.get_tools()</code> returns the collected function tools.
+        A failed server is logged and skipped; it does not crash the run.
+      </p>
+
+      <h2 id="recipes">Recipes</h2>
+
+      <h3>Lead generation with persistent state</h3>
+      <pre><code class="language-python">import asyncio
+
+from mindchan import MindchanClient, SQLiteStore
+
+async def main():
+    store = SQLiteStore("./leadgen/.mindchan.sqlite3")
+    async with MindchanClient(
+        api_key="sk-...",
+        memory=store,
+        instructions=(
+            "You are a B2B lead researcher. Use web search, verify claims, and "
+            "return a compact table with company, website, contact, and score."
+        ),
+        disabled_tools={"execute_command", "delete_file", "delete_directory"},
+        max_turns=12,
+    ) as client:
+        report = await client.chat(
+            "gpt-4o-mini",
+            "Find 5 mid-sized logistics companies in Kolkata with public contact pages.",
+            session_id="kolkata-logistics",
+            user_id="sales",
+        )
+        print(report)
+
+asyncio.run(main())</code></pre>
+
+      <h3>Stream to a console without printing tool noise</h3>
+      <pre><code class="language-python">from openai.types.responses import ResponseTextDeltaEvent
+
+result = await client.chat_box("gpt-4o-mini", "Draft a follow-up email.")
+async for event in result.stream_events():
+    if event.type == "raw_response_event" and isinstance(event.data, ResponseTextDeltaEvent):
+        print(event.data.delta, end="", flush=True)</code></pre>
+
+      <h3>Headless database writes</h3>
+      <p>
+        Medium-risk database writes default to asking. For unattended jobs, opt in
+        explicitly and keep destructive operations gated:
+      </p>
+      <pre><code class="language-python">client = MindchanClient(
+    api_key="sk-...",
+    medium_risk="auto",
+    permission_mode="auto",
+)
+
+await client.chat(
+    "gpt-4o-mini",
+    "Create a leads database, add a companies table, and insert one test row.",
+    session_id="db-setup",
+)</code></pre>
+
+      <h3>Two agents, two sessions</h3>
+      <pre><code class="language-python">await client.chat("gpt-4o-mini", "Plan the launch.", session_id="planner")
+await client.chat("gpt-4o-mini", "Review this budget.", session_id="reviewer")</code></pre>
+
+      <h2 id="reference">API reference</h2>
+      <h3>Top-level exports</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>MindchanClient</code></td><td>Async agent client.</td></tr>
+            <tr><td><code>create_tool</code></td><td>Build a <code>FunctionTool</code> from a Pydantic schema.</td></tr>
+            <tr><td><code>StorageProvider</code></td><td>Abstract storage interface.</td></tr>
+            <tr><td><code>InMemoryStore</code>, <code>SQLiteStore</code></td><td>Built-in stores.</td></tr>
+            <tr><td><code>InMemorySession</code></td><td>Minimal in-memory session implementation.</td></tr>
+            <tr><td><code>create_storage</code></td><td>Factory for both stores.</td></tr>
+            <tr><td><code>__version__</code></td><td>Installed package version.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Tool exports</h3>
+      <p>
+        <code>create_tool</code>, <code>get_system_tools</code>,
+        <code>get_web_tools</code>, <code>todo_write</code>,
+        <code>load_skill_tool</code>, <code>build_memory_tools</code>,
+        <code>build_manage_database_tool</code>,
+        <code>build_request_approval_tool</code>.
+      </p>
+
+      <h2 id="notes">Notes and limits</h2>
+      <div class="callout warn">
+        <span class="callout-icon">⚠️</span>
+        <div>
+          <strong>Not an OS sandbox</strong>
+          <p>
+            <code>execute_command</code>, Python tasks, and MCP servers run with
+            the host user's permissions. File tools constrain paths, but they do
+            not isolate the process. Run untrusted workloads separately.
+          </p>
+        </div>
+      </div>
+      <ul>
+        <li><strong>Default storage is not persistent.</strong> Pass <code>SQLiteStore</code> or <code>create_storage(path)</code>.</li>
+        <li><strong>Instructions replace, not extend.</strong> A custom prompt replaces the built-in one; append what you want to keep.</li>
+        <li><strong>Browser is optional.</strong> Without the extra, the <code>browser</code> tool returns an install hint instead of failing the run.</li>
+        <li><strong>Web search needs network access.</strong> The <code>web</code> tool uses <code>ddgs</code> and <code>httpx</code>.</li>
+        <li><strong>Workspace scope.</strong> File tools and database storage stay inside <code>MINDCHAN_WORKSPACE</code>.</li>
+        <li><strong>Turn limit.</strong> Increase <code>max_turns</code> for long tool chains; set it to <code>None</code> only when you have another stop condition.</li>
+      </ul>
+
+      <div class="callout tip">
+        <span class="callout-icon">➡️</span>
+        <div>
+          <strong>Want the UI instead?</strong>
+          <p>See the <a href="frontend.html">frontend guide</a> for setup, approvals in the browser, the SSE protocol, and the REST API.</p>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Mindchan SDK docs · Python 3.11+ · MIT</span>
+      <span>
+        <a href="index.html">Home</a> ·
+        <a href="frontend.html">Frontend</a> ·
+        <a href="https://github.com/kandarpa02/orbit_agent" rel="noopener">GitHub</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>
