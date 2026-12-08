@@ -130,8 +130,13 @@ an authorization boundary. In Auto mode, MCP tools run without approval
 prompts. Treat MCP servers as trusted programs: stdio servers run as child
 processes with the permissions of the Mindchan user.
 
-The dashboard binds to `127.0.0.1` by default. Keep it on localhost unless you
-have separately secured access to the machine. On Windows, if a client forcibly
+The dashboard binds to `127.0.0.1` by default. For LAN access from other devices,
+run `mindchan dashboard --host 0.0.0.0 --port 3940` and open
+`http://<your-machine-ip>:3940`. LAN mode also relaxes the localhost-only host
+header filter so the machine's IP is accepted. Only use it on a trusted network —
+anyone who can reach the port can use the dashboard and its tools — and allow the
+port through your OS firewall if needed. Keep the default localhost mode unless
+you have separately secured access to the machine. On Windows, if a client forcibly
 closes a connection, Mindchan ignores the expected `WinError 10054` during socket
 cleanup while continuing to report other event-loop errors.
 

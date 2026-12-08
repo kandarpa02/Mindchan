@@ -81,6 +81,38 @@ class CliTests(unittest.TestCase):
         self.assertIn("mcp", result.output)
         self.assertIn("mcp-list", result.output)
 
+    def test_dashboard_defaults_to_localhost(self):
+        with (
+            patch("mindchan.cli.create_app") as create,
+            patch("mindchan.cli.uvicorn.Server") as server_class,
+        ):
+            result = self.runner.invoke(app, ["dashboard", "--no-open"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        create.assert_called_once_with(allow_remote=False)
+        config = server_class.call_args.args[0]
+        self.assertEqual(config.host, "127.0.0.1")
+        self.assertEqual(config.port, 3940)
+        server_class.return_value.run.assert_called_once_with()
+
+    def test_dashboard_host_option_enables_lan_binding(self):
+        with (
+            patch("mindchan.cli.create_app") as create,
+            patch("mindchan.cli.uvicorn.Server") as server_class,
+        ):
+            result = self.runner.invoke(
+                app,
+                ["dashboard", "--host", "0.0.0.0", "--port", "3940", "--no-open"],
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        create.assert_called_once_with(allow_remote=True)
+        config = server_class.call_args.args[0]
+        self.assertEqual(config.host, "0.0.0.0")
+        self.assertEqual(config.port, 3940)
+        self.assertIn("http://127.0.0.1:3940", result.output)
+        self.assertIn("LAN mode", result.output)
+
     def test_mcp_imports_one_config_using_its_filename_as_default_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

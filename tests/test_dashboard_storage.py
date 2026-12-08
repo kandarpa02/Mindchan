@@ -142,6 +142,25 @@ def create_test_profile(client):
 
 
 class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
+    def test_local_mode_rejects_lan_host_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                self.assertEqual(client.get("/api/status").status_code, 200)
+                self.assertEqual(
+                    client.get("/api/status", headers={"Host": "192.168.1.20:3940"}).status_code,
+                    400,
+                )
+
+    def test_lan_mode_accepts_machine_ip_host_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(
+                Path(directory) / "dashboard.sqlite3",
+                allow_remote=True,
+            )
+            with TestClient(app, base_url="http://192.168.1.20:3940") as client:
+                self.assertEqual(client.get("/api/status").status_code, 200)
+
     async def test_skill_catalog_api_lists_existing_skills(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(

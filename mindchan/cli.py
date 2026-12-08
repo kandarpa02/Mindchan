@@ -86,16 +86,27 @@ def main(
 
 @app.command()
 def dashboard(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Host/IP to bind. Use 0.0.0.0 for LAN access.",
+    ),
     port: int = typer.Option(3940, help="Dashboard port."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the dashboard in your browser."),
 ):
     """Start the local Mindchan chat dashboard."""
-    url = f"http://127.0.0.1:{port}"
+    browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    if ":" in browser_host and not browser_host.startswith("["):
+        browser_host = f"[{browser_host}]"
+    url = f"http://{browser_host}:{port}"
     typer.echo(f"Mindchan dashboard: {url}")
+    if host in {"0.0.0.0", "::"}:
+        typer.echo("LAN mode: devices on your network can access Mindchan.")
+        typer.echo("Only enable this on a trusted network; anyone who can reach it can use your profile and tools.")
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(),
-            host="127.0.0.1",
+            create_app(allow_remote=(host not in {"127.0.0.1", "localhost", "::1"})),
+            host=host,
             port=port,
             loop="mindchan.cli:_dashboard_loop_factory",
         )

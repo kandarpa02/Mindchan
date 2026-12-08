@@ -548,6 +548,7 @@ class _ThinkTagSplitter:
 def create_app(
     database_path: str | Path | None = None,
     credentials=None,
+    allow_remote: bool = False,
 ) -> FastAPI:
     store = SQLiteStore(database_path or DATABASE_PATH)
     credentials = keyring if credentials is None else credentials
@@ -587,7 +588,9 @@ def create_app(
     app = FastAPI(title="Mindchan Dashboard", lifespan=lifespan)
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["127.0.0.1", "localhost"],
+        # A wildcard is required for LAN clients to connect using this machine's IP.
+        # Profile authentication still protects the API.
+        allowed_hosts=["*"] if allow_remote else ["127.0.0.1", "localhost"],
     )
     app.state.store = store
     app.state.client = None

@@ -61,7 +61,7 @@
         <span class="badge"><strong>FastAPI</strong> + SSE</span>
         <span class="badge"><strong>Vanilla</strong> JS/CSS</span>
         <span class="badge"><strong>SQLite</strong> history</span>
-        <span class="badge"><strong>127.0.0.1</strong> only</span>
+        <span class="badge"><strong>127.0.0.1</strong> default</span>
         <span class="badge"><strong>No bundler</strong></span>
       </div>
 
@@ -104,14 +104,33 @@
 mindchan dashboard
 
 # choose a port / keep the browser closed
-mindchan dashboard --port 4000 --no-open</code></pre>
+mindchan dashboard --port 4000 --no-open
+
+# LAN mode: other devices on your network can connect
+mindchan dashboard --host 0.0.0.0 --port 3940</code></pre>
 
       <p>
-        The server always binds to <code>127.0.0.1</code> and only accepts
-        <code>127.0.0.1</code> or <code>localhost</code> as host headers. To
-        expose it on a network, put a properly secured reverse proxy in front of
-        it — do not change the bind address casually.
+        By default the server binds to <code>127.0.0.1</code> and only accepts
+        <code>127.0.0.1</code> or <code>localhost</code> as host headers. Use
+        <code>--host 0.0.0.0</code> to enable LAN mode, then open
+        <code>http://&lt;your-machine-ip&gt;:3940</code> from another device on
+        the same network. You can also bind a specific interface, for example
+        <code>--host 192.168.1.20</code>.
       </p>
+
+      <div class="callout danger">
+        <span class="callout-icon">⚠️</span>
+        <div>
+          <strong>LAN mode is an explicit trust decision</strong>
+          <p>
+            Anyone who can reach the port can use the dashboard, including its
+            tools. Only enable it on a network you trust, keep your profile
+            password private, and allow the port through your OS firewall if
+            needed. For internet exposure, use a properly secured reverse proxy
+            with TLS instead.
+          </p>
+        </div>
+      </div>
 
       <h3>Reset local data</h3>
       <pre><code class="language-bash">mindchan --reset</code></pre>
@@ -386,7 +405,7 @@ mindchan mcp-list .\servers.json</code></pre>
 
       <h2 id="security">Security model</h2>
       <ul>
-        <li><strong>Localhost binding.</strong> Uvicorn binds <code>127.0.0.1</code>; <code>TrustedHostMiddleware</code> allows only <code>127.0.0.1</code> and <code>localhost</code>.</li>
+        <li><strong>Localhost binding by default.</strong> Uvicorn binds <code>127.0.0.1</code> and <code>TrustedHostMiddleware</code> allows only <code>127.0.0.1</code> and <code>localhost</code>. Passing <code>--host</code> with any other address opts into remote access and relaxes the host-header filter so LAN IPs work.</li>
         <li><strong>Profile gate.</strong> A local password protects all API routes except status and auth. Sessions last 30 days and are server-side, <code>HttpOnly</code>, <code>SameSite=Strict</code>, and marked secure when served over HTTPS.</li>
         <li><strong>Credentials.</strong> The provider API key lives in the OS credential store. The database keeps only the base URL, model, and settings.</li>
         <li><strong>Tool approvals.</strong> Approval is enforced in the execution layer. High and critical actions always require an interactive decision; medium-risk database writes follow the configured policy.</li>
@@ -440,6 +459,8 @@ mindchan mcp-list .\servers.json</code></pre>
           <thead><tr><th>Symptom</th><th>Check</th></tr></thead>
           <tbody>
             <tr><td>Port already in use</td><td>Run with <code>--port 4000</code> or stop the other process.</td></tr>
+            <tr><td>LAN device cannot connect</td><td>Start with <code>--host 0.0.0.0</code>, use the machine's LAN IP (not <code>127.0.0.1</code>), and allow the port in your OS firewall.</td></tr>
+            <tr><td>“Invalid host header” on LAN</td><td>The dashboard was started in default local mode. Restart with <code>--host 0.0.0.0</code> or your machine's LAN IP.</td></tr>
             <tr><td>“Configure an LLM connection first”</td><td>Open <em>Settings → Model</em> and save a provider.</td></tr>
             <tr><td>Keyring error on save/startup</td><td>Unlock or install your OS credential store; Mindchan will not fall back to plaintext.</td></tr>
             <tr><td>401 “Unlock your Mindchan profile”</td><td>Log in again; the cookie expired or the server restarted.</td></tr>
