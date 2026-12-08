@@ -1,7 +1,20 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  function createSessionId() {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+
+    // randomUUID is restricted to secure contexts, but the LAN dashboard
+    // commonly uses plain HTTP. Keep UUID-compatible IDs there too.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"));
+    return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10).join("")}`;
+  }
+
   const state = {
-    sessionId: crypto.randomUUID(),
+    sessionId: createSessionId(),
     busy: false,
     activeSessionId: null,
     backgroundRunTimer: null,
@@ -463,7 +476,7 @@
       copy.textContent = "Copy";
       copy.addEventListener("click", async () => {
         try {
-          await navigator.clipboard.writeText(state.messages[index]?.content || "");
+          await copyText(state.messages[index]?.content || "");
           toast("Response copied");
         } catch (error) {
           toast(`Could not copy response: ${error.message}`);
@@ -748,6 +761,30 @@
     if (!usage) return "Tokens used · —";
     const total = usage.input_tokens + usage.output_tokens;
     return `Tokens used · ${total.toLocaleString()}`;
+  }
+  async function copyText(text) {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+
+    // Clipboard access is unavailable in some plain-HTTP LAN browsers.
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.top = "0";
+    field.style.left = "-9999px";
+    document.body.appendChild(field);
+    try {
+      field.focus();
+      field.select();
+      field.setSelectionRange(0, text.length);
+      const copied = document.execCommand("copy");
+      if (!copied) throw new Error("Clipboard access is unavailable. Select the response text and copy it manually.");
+    } finally {
+      field.remove();
+    }
   }
   function renderContext(context) {
     state.contextData = context;
@@ -1586,7 +1623,7 @@
   function startNewChat() {
     if (state.busy) return;
     if (state.retryJob) pauseRetry(state.retryJob);
-    state.sessionId = crypto.randomUUID();
+    state.sessionId = createSessionId();
     state.messages = [];
     state.currentWorkflow = null;
     setWelcomeHeadline();

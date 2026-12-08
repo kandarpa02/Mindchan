@@ -161,6 +161,22 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             with TestClient(app, base_url="http://192.168.1.20:3940") as client:
                 self.assertEqual(client.get("/api/status").status_code, 200)
 
+    def test_lan_dashboard_does_not_require_secure_context_apis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3", allow_remote=True)
+            with TestClient(app, base_url="http://192.168.1.20:3940") as client:
+                html = client.get("/").text
+                script = client.get("/static/app.js").text
+                self.assertIn('src="/static/app.js?v=5"', html)
+                self.assertIn("function createSessionId()", script)
+                self.assertEqual(script.count("sessionId: createSessionId()"), 1)
+                self.assertEqual(script.count("state.sessionId = createSessionId()"), 1)
+                self.assertNotIn("sessionId: crypto.randomUUID()", script)
+                self.assertNotIn("state.sessionId = crypto.randomUUID()", script)
+                self.assertIn("crypto.getRandomValues", script)
+                self.assertIn("async function copyText(text)", script)
+                self.assertIn("document.execCommand", script)
+
     async def test_skill_catalog_api_lists_existing_skills(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(
