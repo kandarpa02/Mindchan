@@ -735,7 +735,12 @@ def create_app(
     )
     @app.get("/")
     async def index():
-        return FileResponse(Path(__file__).parent / "dashboard" / "index.html")
+        # Keep the HTML shell fresh so it always points at the current assets.
+        # A cached shell can otherwise keep loading an older, broken app.js.
+        return FileResponse(
+            Path(__file__).parent / "dashboard" / "index.html",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/status")
     async def status(request: Request):

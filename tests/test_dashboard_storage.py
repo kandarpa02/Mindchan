@@ -165,8 +165,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3", allow_remote=True)
             with TestClient(app, base_url="http://192.168.1.20:3940") as client:
-                html = client.get("/").text
+                index = client.get("/")
+                html = index.text
                 script = client.get("/static/app.js").text
+                self.assertEqual(index.headers["Cache-Control"], "no-store")
                 self.assertIn('src="/static/app.js?v=5"', html)
                 self.assertIn("function createSessionId()", script)
                 self.assertEqual(script.count("sessionId: createSessionId()"), 1)
