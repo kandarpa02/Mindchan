@@ -172,7 +172,11 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 html = index.text
                 script = client.get("/static/app.js").text
                 self.assertEqual(index.headers["Cache-Control"], "no-store")
+<<<<<<< HEAD
                 self.assertIn('src="/static/app.js?v=6"', html)
+=======
+                self.assertIn('src="/static/app.js?v=5"', html)
+>>>>>>> 57197267a76e9e11318623e38f029e40c49f27f4
                 self.assertIn("function createSessionId()", script)
                 self.assertEqual(script.count("sessionId: createSessionId()"), 1)
                 self.assertEqual(script.count("state.sessionId = createSessionId()"), 1)
