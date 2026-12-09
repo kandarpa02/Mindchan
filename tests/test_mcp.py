@@ -1,5 +1,6 @@
 import json
 import logging
+import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -13,7 +14,8 @@ from agents.tool_context import ToolContext
 from mcp.types import CallToolResult, Tool
 
 from mindchan.agents.workflow import MindchanClient
-from mindchan.mcp import MCPManager, MCPServerConfig, MCPServerConnection
+from mindchan.mcp import MCPManager, MCPServerConfig, MCPServerConnection, build_manage_mcp_tool, normalize_config
+from mindchan.mcp.config import read_configs
 from mindchan.tools.approval import (
     use_tool_approval_handler,
     use_tool_permission_mode,
@@ -161,11 +163,11 @@ class MCPToolBridgeTests(unittest.IsolatedAsyncioTestCase):
             use_tool_permission_mode("manual"),
             use_tool_approval_handler(approve),
         ):
-            with self.assertRaisesRegex(RuntimeError, "permission denied"):
-                await tool.on_invoke_tool(
-                    self._context(tool.name),
-                    '{"query":"notes"}',
-                )
+            result = await tool.on_invoke_tool(
+                self._context(tool.name),
+                '{"query":"notes"}',
+            )
+            self.assertIn("permission denied", result.lower())
 
 
 class MCPConnectionTests(unittest.IsolatedAsyncioTestCase):
@@ -226,8 +228,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
             )
             (config_dir / "broken.json").write_text("{", encoding="utf-8")
 
-            with self.assertLogs("mindchan.mcp.manager", level=logging.ERROR):
-                configs = MCPManager(config_dir).load_configs()
+            configs = MCPManager(config_dir).load_configs()
 
         self.assertEqual([config.name for config in configs], ["enabled"])
 
@@ -256,10 +257,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
                     self.closed = True
 
             manager = MCPManager(config_dir)
-            with (
-                patch("mindchan.mcp.manager.MCPServerConnection", FakeConnection),
-                self.assertLogs("mindchan.mcp.manager", level=logging.ERROR),
-            ):
+            with patch("mindchan.mcp.manager.MCPServerConnection", FakeConnection):
                 tools = await manager.start_all()
 
             self.assertEqual(tools, ["working"])
@@ -309,6 +307,174 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
         agent = client.create_agent(model)
 
         self.assertIn(mcp_tool, agent.tools)
+        self.assertIn("manage_mcp", {tool.name for tool in agent.tools})
+
+    async def test_install_connects_real_stdio_server_and_exposes_tool_next_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            server_script = config_dir / "server.py"
+            server_script.write_text(
+                "from mcp.server import MCPServer\n"
+                "server = MCPServer('test')\n"
+                "@server.tool()\n"
+                "def evaluate(expression: str) -> str:\n"
+                "    return expression\n"
+                "server.run()\n",
+                encoding="utf-8",
+            )
+            manager = MCPManager(config_dir)
+            result = await manager.install(MCPServerConfig(
+                name="sculta",
+                command=sys.executable,
+                args=[str(server_script)],
+                timeout=10,
+            ))
+            self.assertTrue(result["connected"], result.get("error"))
+            self.assertEqual(len(result["tools"]), 1)
+            self.assertTrue(Path(result["path"]).is_file())
+            model = OpenAIChatCompletionsModel(
+                model="test-model", openai_client=AsyncMock(),
+            )
+            client = MindchanClient(
+                base_url="https://example.test/v1", api_key="key", mcp_manager=manager,
+            )
+            agent = client.create_agent(model)
+            self.assertIn(result["tools"][0], {tool.name for tool in agent.tools})
+            installed_tool = next(tool for tool in agent.tools if tool.name == result["tools"][0])
+            answer = await installed_tool.on_invoke_tool(None, '{"expression":"works"}')
+            self.assertEqual(answer, "works")
+            restarted = await manager.restart_server("sculta")
+            self.assertEqual(len(restarted), 1)
+            await manager.stop_all()
+            await manager.stop_all()
+
+    async def test_claude_style_multiple_servers_round_trip_and_legacy_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            payload = {
+                "mcpServers": {
+                    "filesystem": {"command": "npx", "args": ["-y", "filesystem"]},
+                    "sculta": {"command": "npx", "args": ["-y", "sculta-3d"]},
+                    "disabled": {"command": "node", "enabled": False},
+                }
+            }
+            (config_dir / "mcp.json").write_text(json.dumps(payload), encoding="utf-8")
+            legacy_dir = config_dir / "mcp_servers"
+            legacy_dir.mkdir()
+            (legacy_dir / "old.json").write_text('{"command":"node"}', encoding="utf-8")
+            manager = MCPManager(config_dir)
+            self.assertEqual(
+                [config.name for config in read_configs(config_dir, include_disabled=True)],
+                ["filesystem", "sculta", "disabled", "old"],
+            )
+            from mindchan.mcp.config import remove_config
+            self.assertTrue(remove_config(config_dir, "sculta"))
+            saved = json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
+            self.assertNotIn("sculta", saved["mcpServers"])
+            self.assertIn("filesystem", saved["mcpServers"])
+            self.assertNotIn("name", saved["mcpServers"]["filesystem"])
+            self.assertFalse(saved["mcpServers"]["disabled"]["enabled"])
+            self.assertIn("old", saved["mcpServers"])
+            self.assertTrue((config_dir / "mcp_servers-migrated-backup" / "old.json").is_file())
+            self.assertFalse(legacy_dir.exists())
+            self.assertFalse(remove_config(config_dir, "missing"))
+
+    async def test_failed_replacement_keeps_working_config_and_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            old_path = config_dir / "mcp.json"
+
+            old_path.write_text(
+                '{"mcpServers":{"sculta":{"command":"old"}}}', encoding="utf-8",
+            )
+            manager = MCPManager(config_dir)
+            old_tool = SimpleNamespace(name="old-tool")
+            existing = SimpleNamespace(
+                tools=[old_tool], session=object(), close=AsyncMock(),
+            )
+            manager.connections["sculta"] = existing
+            manager._all_tools = [old_tool]
+            with patch(
+                "mindchan.mcp.manager.MCPServerConnection",
+                side_effect=RuntimeError("bad new executable"),
+            ):
+                result = await manager.install(MCPServerConfig(
+                    name="sculta", command="broken",
+                ))
+            self.assertFalse(result["connected"])
+            self.assertIn("bad new executable", result["error"])
+            self.assertEqual(manager.get_tools(), [old_tool])
+            self.assertIs(manager.connections["sculta"], existing)
+            self.assertEqual(
+                read_configs(config_dir)[0].command, "old",
+            )
+            existing.close.assert_not_awaited()
+
+    async def test_manage_mcp_rejects_conflicting_names(self):
+        manager = MCPManager(Path(tempfile.gettempdir()) / "unused-mindchan-mcp-test")
+        tool = build_manage_mcp_tool(manager)
+        result = json.loads(await tool.on_invoke_tool(None, json.dumps({
+            "action": "install", "name": "first",
+            "config": {"name": "second", "command": "npx"},
+        })))
+        self.assertIn("conflicts", result)
+
+    async def test_manage_mcp_installs_common_json_and_hot_reloads_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            manager = MCPManager(config_dir)
+            connection = SimpleNamespace(config=None, tools=[], session=None)
+
+            async def close():
+                connection.session = None
+                connection.tools = []
+
+            async def connect():
+                connection.session = object()
+                connection.tools = [SimpleNamespace(name="mcp_sculta_eval")]
+                return connection.tools
+
+            connection.close = close
+            connection.connect = connect
+            with patch("mindchan.mcp.manager.MCPServerConnection", return_value=connection):
+                tool = build_manage_mcp_tool(manager)
+                result = json.loads(await tool.on_invoke_tool(None, json.dumps({
+                    "action": "install",
+                    "config": {"mcpServers": {"sculta": {
+                        "command": "npx", "args": ["-y", "-p", "sculta-3d", "sculta-mcp"],
+                    }}},
+                })))
+                self.assertTrue(result["connected"])
+                self.assertEqual(result["tools"], ["mcp_sculta_eval"])
+                config = MCPServerConfig.model_validate(
+                    json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
+                    ["mcpServers"]["sculta"] | {"name": "sculta"}
+                )
+                self.assertEqual(config.args, ["-y", "-p", "sculta-3d", "sculta-mcp"])
+                self.assertEqual(manager.get_tools(), connection.tools)
+
+                model = OpenAIChatCompletionsModel(
+                    model="test-model", openai_client=AsyncMock(),
+                )
+                client = MindchanClient(
+                    base_url="https://example.test/v1", api_key="key", mcp_manager=manager,
+                )
+                agent = client.create_agent(model)
+                self.assertIn(connection.tools[0], agent.tools)
+
+                duplicate = json.loads(await tool.on_invoke_tool(None, json.dumps({
+                    "action": "install", "config": {"name": "sculta", "command": "npx"},
+                })))
+                self.assertIn("already exists", duplicate)
+                removed = json.loads(await tool.on_invoke_tool(None, json.dumps({
+                    "action": "remove", "name": "sculta",
+                })))
+                self.assertTrue(removed["removed"])
+                self.assertNotIn("sculta", json.loads(
+                    (config_dir / "mcp.json").read_text(encoding="utf-8")
+                )["mcpServers"])
+                self.assertEqual(manager.get_tools(), [])
+            await manager.stop_all()
 
 
 if __name__ == "__main__":

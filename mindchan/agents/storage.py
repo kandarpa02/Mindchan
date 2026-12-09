@@ -137,10 +137,61 @@ class SQLiteStore(StorageProvider):
                     message_id INTEGER NOT NULL REFERENCES dashboard_messages(id) ON DELETE CASCADE,
                     file_name TEXT NOT NULL,
                     mime_type TEXT NOT NULL,
-                    content BLOB NOT NULL
+                    content BLOB,
+                    source TEXT NOT NULL DEFAULT 'upload',
+                    workspace_path TEXT
                 )
                 """
             )
+            attachment_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(dashboard_attachments)"
+                ).fetchall()
+            }
+            for column, definition in (
+                ("source", "TEXT NOT NULL DEFAULT 'upload'"),
+                ("workspace_path", "TEXT"),
+            ):
+                if column not in attachment_columns:
+                    connection.execute(
+                        f"ALTER TABLE dashboard_attachments ADD COLUMN {column} {definition}"
+                    )
+            # Older uploads used a NOT NULL blob column. Rebuild that table so
+            # assistant messages can instead retain lightweight workspace paths.
+            content_column = next(
+                (row for row in connection.execute(
+                    "PRAGMA table_info(dashboard_attachments)"
+                ).fetchall() if row["name"] == "content"),
+                None,
+            )
+            if content_column is not None and content_column["notnull"]:
+                connection.execute(
+                    "ALTER TABLE dashboard_attachments RENAME TO dashboard_attachments_legacy"
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE dashboard_attachments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        message_id INTEGER NOT NULL REFERENCES dashboard_messages(id) ON DELETE CASCADE,
+                        file_name TEXT NOT NULL,
+                        mime_type TEXT NOT NULL,
+                        content BLOB,
+                        source TEXT NOT NULL DEFAULT 'upload',
+                        workspace_path TEXT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO dashboard_attachments
+                        (id, message_id, file_name, mime_type, content, source, workspace_path)
+                    SELECT id, message_id, file_name, mime_type, content,
+                        COALESCE(source, 'upload'), NULL
+                    FROM dashboard_attachments_legacy
+                    """
+                )
+                connection.execute("DROP TABLE dashboard_attachments_legacy")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS dashboard_provider (
@@ -269,23 +320,25 @@ class SQLiteStore(StorageProvider):
             ).fetchone()
         return row["value"] if row is not None else "auto"
 
-    def set_last_workspace(self, path: str) -> None:
+    def set_medium_risk_policy(self, policy: str) -> None:
+        if policy not in {"auto", "manual"}:
+            raise ValueError("Medium-risk policy must be 'auto' or 'manual'.")
         with self._connection() as connection:
             connection.execute(
                 """
                 INSERT INTO dashboard_settings (setting, value)
-                VALUES ('last_workspace', ?)
+                VALUES ('medium_risk_policy', ?)
                 ON CONFLICT(setting) DO UPDATE SET value = excluded.value
                 """,
-                (path,),
+                (policy,),
             )
 
-    def get_last_workspace(self) -> str | None:
+    def get_medium_risk_policy(self) -> str:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT value FROM dashboard_settings WHERE setting = 'last_workspace'"
+                "SELECT value FROM dashboard_settings WHERE setting = 'medium_risk_policy'"
             ).fetchone()
-        return row["value"] if row is not None else None
+        return row["value"] if row is not None else "manual"
 
     def has_profile(self) -> bool:
         with self._connection() as connection:
@@ -452,14 +505,16 @@ class SQLiteStore(StorageProvider):
                 connection.execute(
                     """
                     INSERT INTO dashboard_attachments
-                        (message_id, file_name, mime_type, content)
-                    VALUES (?, ?, ?, ?)
+                        (message_id, file_name, mime_type, content, source, workspace_path)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         message_id,
                         attachment["file_name"],
                         attachment["mime_type"],
-                        attachment["content"],
+                        attachment.get("content"),
+                        attachment.get("source", "upload"),
+                        attachment.get("workspace_path"),
                     ),
                 )
         return message_id
@@ -478,15 +533,21 @@ class SQLiteStore(StorageProvider):
             for row in rows:
                 attachments = connection.execute(
                     """
-                    SELECT id, file_name, mime_type FROM dashboard_attachments
+                    SELECT id, file_name, mime_type, source, workspace_path
+                    FROM dashboard_attachments
                     WHERE message_id = ? ORDER BY id
                     """,
                     (row["id"],),
                 ).fetchall()
+                attachment_metadata = [dict(item) for item in attachments]
+                for attachment in attachment_metadata:
+                    if attachment["source"] == "workspace":
+                        attachment.pop("id", None)
                 message = {
+                    "id": row["id"],
                     "role": row["role"],
                     "content": row["content"],
-                    "attachments": [dict(item) for item in attachments],
+                    "attachments": attachment_metadata,
                 }
                 if row["usage_input_tokens"] is not None:
                     message["usage"] = {
@@ -495,6 +556,60 @@ class SQLiteStore(StorageProvider):
                     }
                 messages.append(message)
         return messages
+
+    def get_message(self, message_id: int) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT session_id FROM dashboard_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return next(
+            (message for message in self.list_messages(row["session_id"])
+             if message.get("id") == message_id),
+            None,
+        )
+
+    def get_attachment(self, attachment_id: int) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT id, file_name, mime_type, content, source
+                FROM dashboard_attachments
+                WHERE id = ? AND source = 'upload'
+                """,
+                (attachment_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        attachment = dict(row)
+        if not isinstance(attachment["content"], bytes):
+            return None
+        return attachment
+
+    def add_message_attachments(self, message_id: int, attachments: list[dict]) -> None:
+        """Refresh derived workspace references after a saved assistant turn."""
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM dashboard_attachments WHERE message_id = ? AND source = 'workspace'",
+                (message_id,),
+            )
+            for attachment in attachments:
+                connection.execute(
+                    """
+                    INSERT INTO dashboard_attachments
+                        (message_id, file_name, mime_type, content, source, workspace_path)
+                    VALUES (?, ?, ?, NULL, 'workspace', ?)
+                    """,
+                    (
+                        message_id,
+                        attachment["file_name"],
+                        attachment["mime_type"],
+                        attachment["workspace_path"],
+                    ),
+                )
+
 
     async def replace_user_message(
         self,
@@ -519,7 +634,8 @@ class SQLiteStore(StorageProvider):
                 raise ValueError("Only user messages can be edited.")
             retained_attachments = connection.execute(
                 """
-                SELECT file_name, mime_type, content FROM dashboard_attachments
+                SELECT file_name, mime_type, content, source, workspace_path
+                FROM dashboard_attachments
                 WHERE message_id = ? ORDER BY id
                 """,
                 (target["id"],),
@@ -555,6 +671,8 @@ class SQLiteStore(StorageProvider):
                             "file_name": row["file_name"],
                             "mime_type": row["mime_type"],
                             "content": row["content"],
+                            "source": row["source"],
+                            "workspace_path": row["workspace_path"],
                         }
                         for row in retained_attachments
                     ],
@@ -566,6 +684,8 @@ class SQLiteStore(StorageProvider):
                         "file_name": row["file_name"],
                         "mime_type": row["mime_type"],
                         "content": row["content"],
+                        "source": row["source"],
+                        "workspace_path": row["workspace_path"],
                     }
                     for row in retained_attachments
                 ]
@@ -581,14 +701,16 @@ class SQLiteStore(StorageProvider):
                 connection.execute(
                     """
                     INSERT INTO dashboard_attachments
-                        (message_id, file_name, mime_type, content)
-                    VALUES (?, ?, ?, ?)
+                        (message_id, file_name, mime_type, content, source, workspace_path)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cursor.lastrowid,
                         attachment["file_name"],
                         attachment["mime_type"],
-                        attachment["content"],
+                        attachment.get("content"),
+                        attachment.get("source", "upload"),
+                        attachment.get("workspace_path"),
                     ),
                 )
         self.touch_chat(session_id, content)
@@ -597,6 +719,8 @@ class SQLiteStore(StorageProvider):
                 "file_name": row["file_name"],
                 "mime_type": row["mime_type"],
                 "content": row["content"],
+                "source": row["source"],
+                "workspace_path": row["workspace_path"],
             }
             for row in chosen_attachments
         ]

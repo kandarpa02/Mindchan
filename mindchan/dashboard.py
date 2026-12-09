@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -20,7 +21,7 @@ import markdown
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import keyring
 from fastapi import FastAPI, HTTPException, Request
@@ -28,7 +29,6 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.concurrency import run_in_threadpool
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputItemAddedEvent,
@@ -41,11 +41,10 @@ from openai.types.responses import (
 
 from .agents.storage import SQLiteStore
 from .agents.workflow import MindchanClient
-from .agents.mindchan_code.base import CodingClient
 from .mcp import MCPManager
-from .tools.approval import use_tool_approval_handler, use_tool_permission_mode
-from .tools.system import SKIP_DIRECTORY_NAMES, is_inside, resolve_path
-from skills.base import list_skills, load_skill
+from .tools.approval import use_medium_risk_policy, use_tool_approval_handler, use_tool_permission_mode
+from .tools.system import resolve_path
+from skills.base import canonical_skill_name, list_skills, load_skill
 
 logger = logging.getLogger(__name__)
 KEYRING_SERVICE = "mindchan-dashboard"
@@ -62,17 +61,32 @@ TEXT_ATTACHMENT_TYPES = {
     "application/json",
 }
 IMAGE_ATTACHMENT_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+INLINE_MEDIA_MIME_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/ogg",
+    "audio/wav",
+    "audio/webm",
+    "application/pdf",
+}
+WORKSPACE_PATH_PATTERN = re.compile(
+    r"(?<![\w\\/:.-])"
+    r"((?:[a-zA-Z]:[\\/])?(?:[\w .-]+[\\/])+[\w .-]+\.[a-zA-Z0-9]{1,10})"
+)
+MAX_WORKSPACE_REFERENCES = 20
 MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_RUN_WORKFLOW_EVENTS = 1000
 MAX_COMPLETED_RUNS = 20
-MAX_WORKSPACE_PREVIEW_BYTES = 512 * 1024
-MAX_WORKSPACE_ENTRIES = 2000
-WINDOWS_RESERVED_FOLDER_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-}
 PROFILE_SESSION_COOKIE = "mindchan_dashboard_session"
 PROFILE_SESSION_MAX_AGE = 30 * 24 * 60 * 60
 PASSWORD_HASH_ITERATIONS = 310_000
@@ -120,17 +134,8 @@ class ToolApprovalDecision(BaseModel):
 
 
 class PermissionModeRequest(BaseModel):
-    permission: Literal["auto", "manual"]
-
-
-class ModeRequest(BaseModel):
-    mode: Literal["normal", "code"]
-    code_directory: str | None = Field(default=None, max_length=4096)
-
-
-class CreateWorkspaceFolderRequest(BaseModel):
-    parent_path: str = Field(min_length=1, max_length=4096)
-    name: str = Field(min_length=1, max_length=255)
+    permission: Literal["auto", "manual"] | None = None
+    medium_risk_policy: Literal["auto", "manual"] | None = None
 
 
 class ProfileRequest(BaseModel):
@@ -153,42 +158,6 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=8, max_length=256)
-
-
-class WorkspacePickerError(RuntimeError):
-    pass
-
-
-def _pick_workspace_directory() -> str | None:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except ImportError as exc:
-        raise WorkspacePickerError(
-            "The native directory picker is unavailable in this Python installation."
-        ) from exc
-
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        raise WorkspacePickerError(
-            "The native directory picker could not be opened on this machine."
-        ) from exc
-
-    try:
-        root.withdraw()
-        root.attributes("-topmost", True)
-        return filedialog.askdirectory(
-            parent=root,
-            title="Choose a Mindchan workspace",
-            mustexist=True,
-        ) or None
-    except tk.TclError as exc:
-        raise WorkspacePickerError(
-            "The native directory picker could not be opened on this machine."
-        ) from exc
-    finally:
-        root.destroy()
 
 
 def _hash_profile_password(password: str) -> tuple[str, str]:
@@ -244,6 +213,11 @@ class _PendingToolApproval:
     description: str
     arguments: dict
     decision: asyncio.Future[bool]
+    risk: str = "low"
+    operation: str = ""
+    target: str = ""
+    impact: str = ""
+    expires_at: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -251,6 +225,11 @@ class _PendingToolApproval:
             "tool": self.tool,
             "description": self.description,
             "arguments": self.arguments,
+            "risk": self.risk,
+            "operation": self.operation,
+            "target": self.target,
+            "impact": self.impact,
+            "expires_at": self.expires_at,
         }
 
 
@@ -311,6 +290,83 @@ def render_markdown(content: str) -> str:
 
 def _event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=True)}\n\n"
+
+
+def _workspace_path(path_value: str) -> Path:
+    try:
+        path = resolve_path(path_value, operation="read")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Workspace file not found.")
+    return path
+
+
+def _file_response(path: Path, download: bool = False) -> FileResponse:
+    mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    inline_type = mime_type.lower().split(";", 1)[0]
+    safe_inline = inline_type in INLINE_MEDIA_MIME_TYPES
+    if not safe_inline:
+        mime_type = "application/octet-stream"
+    return FileResponse(
+        path,
+        media_type=mime_type,
+        filename=path.name,
+        content_disposition_type="attachment" if download or not safe_inline else "inline",
+        headers={
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _workspace_references(content: str) -> list[dict]:
+    references = []
+    seen = set()
+    for match in WORKSPACE_PATH_PATTERN.finditer(content):
+        raw_path = match.group(1)
+        # Match the same inline-code spans as the Markdown renderer. Requiring
+        # balanced backtick delimiters prevents examples in fenced code blocks
+        # or arbitrary unmarked prose from becoming downloadable references.
+        prefix = content[:match.start()]
+        if len(re.findall(r"(?m)^```", prefix)) % 2:
+            continue
+        tick_run = re.search(r"`+$", prefix)
+        if tick_run is None:
+            continue
+        delimiter = tick_run.group(0)
+        remainder = content[match.end():]
+        close = remainder.find(delimiter)
+        if close == -1:
+            continue
+        closing_run = re.match(r"`+", remainder[close:])
+        if closing_run is None or closing_run.group(0) != delimiter:
+            continue
+        if len(delimiter) > 1 and (
+            raw_path.startswith(" ") or raw_path.endswith(" ")
+        ):
+            raw_path = raw_path.strip(" ")
+        try:
+            path = resolve_path(raw_path, operation="read")
+            if not path.is_file():
+                continue
+            identity = str(path).casefold()
+            if identity in seen:
+                continue
+            seen.add(identity)
+            references.append({
+                "file_name": path.name,
+                "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                "source": "workspace",
+                "workspace_path": raw_path,
+            })
+        except (OSError, PermissionError, ValueError):
+            continue
+        if len(references) >= MAX_WORKSPACE_REFERENCES:
+            break
+    return references
 
 
 def _perform_file_action(path: Path, action: str) -> None:
@@ -436,7 +492,7 @@ def _agent_input(
     return [{"role": "user", "content": content}]
 
 
-def _message_preview(value, limit: int = 220) -> str:
+def _message_preview(value, limit: int = 4000) -> str:
     if isinstance(value, str):
         text = value
     else:
@@ -548,6 +604,7 @@ class _ThinkTagSplitter:
 def create_app(
     database_path: str | Path | None = None,
     credentials=None,
+    allow_remote: bool = False,
 ) -> FastAPI:
     store = SQLiteStore(database_path or DATABASE_PATH)
     credentials = keyring if credentials is None else credentials
@@ -587,29 +644,22 @@ def create_app(
     app = FastAPI(title="Mindchan Dashboard", lifespan=lifespan)
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["127.0.0.1", "localhost"],
+        # A wildcard is required for LAN clients to connect using this machine's IP.
+        # Profile authentication still protects the API.
+        allowed_hosts=["*"] if allow_remote else ["127.0.0.1", "localhost"],
     )
     app.state.store = store
     app.state.client = None
-    app.state.coding_client = None
     app.state.mcp_manager = mcp_manager
     app.state.active_runs = active_runs
     app.state.provider_error = credential_error
     app.state.model_context_windows = {}
     app.state.auth_sessions = {}
-    app.state.mode = "normal"  # "normal" or "code"
-    app.state.code_directory = None
     app.state.default_model = (
         saved_provider["model"] if saved_provider is not None else "gpt-4o-mini"
     )
     if saved_provider is not None and saved_api_key:
         app.state.client = MindchanClient(
-            base_url=saved_provider["base_url"],
-            api_key=saved_api_key,
-            memory=store,
-            mcp_manager=mcp_manager,
-        )
-        app.state.coding_client = CodingClient(
             base_url=saved_provider["base_url"],
             api_key=saved_api_key,
             memory=store,
@@ -651,53 +701,6 @@ def create_app(
             path="/",
         )
 
-    def active_workspace_root() -> Path:
-        if app.state.mode != "code" or not app.state.code_directory:
-            raise HTTPException(
-                status_code=409,
-                detail="Choose a workspace before browsing project files.",
-            )
-        try:
-            root = Path(app.state.code_directory).resolve(strict=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=404,
-                detail="The active workspace is no longer available.",
-            ) from exc
-        if not root.is_dir():
-            raise HTTPException(
-                status_code=404,
-                detail="The active workspace is no longer available.",
-            )
-        return root
-
-    def resolve_workspace_path(raw_path: str, root: Path) -> Path:
-        try:
-            candidate = Path(raw_path or ".")
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid workspace path: {exc}",
-            ) from exc
-        if candidate.is_absolute() or candidate.drive:
-            raise HTTPException(
-                status_code=403,
-                detail="Workspace paths must be relative to the active project.",
-            )
-        try:
-            resolved = (root / candidate).resolve(strict=False)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Could not resolve workspace path: {exc}",
-            ) from exc
-        if not is_inside(resolved, root):
-            raise HTTPException(
-                status_code=403,
-                detail="The requested path is outside the active workspace.",
-            )
-        return resolved
-
     async def stop_active_run(session_id: str) -> bool:
         async with active_runs_lock:
             active_run = active_runs.get(session_id)
@@ -732,7 +735,12 @@ def create_app(
     )
     @app.get("/")
     async def index():
-        return FileResponse(Path(__file__).parent / "dashboard" / "index.html")
+        # Keep the HTML shell fresh so it always points at the current assets.
+        # A cached shell can otherwise keep loading an older, broken app.js.
+        return FileResponse(
+            Path(__file__).parent / "dashboard" / "index.html",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/status")
     async def status(request: Request):
@@ -746,234 +754,24 @@ def create_app(
             "model": app.state.default_model,
             "base_url": provider["base_url"] if provider else "",
             "permission": store.get_permission_mode(),
+            "medium_risk_policy": store.get_medium_risk_policy(),
             "credential_error": app.state.provider_error,
             "profile_exists": store.has_profile(),
             "authenticated": authenticated,
-            "mode": app.state.mode,
-            "code_directory": app.state.code_directory if authenticated else None,
-            "last_workspace": store.get_last_workspace() if authenticated else None,
         }
-
-    @app.post("/api/workspace/pick")
-    async def pick_workspace():
-        try:
-            selected = await run_in_threadpool(_pick_workspace_directory)
-        except WorkspacePickerError as exc:
-            logger.warning("Native workspace picker unavailable: %s", exc)
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        if not selected:
-            return {"path": None, "cancelled": True}
-        try:
-            path = Path(selected).expanduser().resolve(strict=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Could not access the selected directory: {exc}",
-            ) from exc
-        if not path.is_dir():
-            raise HTTPException(
-                status_code=422,
-                detail="The selected path is not a directory.",
-            )
-        return {"path": str(path), "cancelled": False}
-
-    @app.post("/api/workspace/create-folder")
-    async def create_workspace_folder(request: CreateWorkspaceFolderRequest):
-        parent_value = Path(request.parent_path).expanduser()
-        try:
-            parent = parent_value.resolve(strict=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Could not access the selected parent directory: {exc}",
-            ) from exc
-        if not parent.is_dir():
-            raise HTTPException(
-                status_code=422,
-                detail="The selected parent path is not a directory.",
-            )
-
-        name = request.name.strip()
-        if (
-            not name
-            or name in {".", ".."}
-            or "/" in name
-            or "\\" in name
-            or any(ord(char) < 32 for char in name)
-            or (
-                os.name == "nt"
-                and (
-                    any(char in name for char in '<>:"|?*')
-                    or name.endswith((" ", "."))
-                    or name.split(".", 1)[0].upper()
-                    in WINDOWS_RESERVED_FOLDER_NAMES
-                )
-            )
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Enter a valid folder name without path separators.",
-            )
-
-        target = parent / name
-        try:
-            await asyncio.to_thread(target.mkdir)
-        except FileExistsError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=f"A file or folder named '{name}' already exists there.",
-            ) from exc
-        except PermissionError as exc:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Permission denied while creating the folder: {exc}",
-            ) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid folder name: {exc}",
-            ) from exc
-        except OSError as exc:
-            logger.exception("Could not create workspace folder")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not create the folder: {exc}",
-            ) from exc
-
-        return {"path": str(target.resolve(strict=True))}
-
-    @app.get("/api/workspace/tree")
-    async def workspace_tree(path: str = "."):
-        root = active_workspace_root()
-        directory = resolve_workspace_path(path, root)
-        if not directory.exists():
-            raise HTTPException(status_code=404, detail="Workspace directory not found.")
-        if not directory.is_dir():
-            raise HTTPException(status_code=422, detail="The selected path is not a directory.")
-
-        def list_entries():
-            entries = []
-            with os.scandir(directory) as children:
-                for child in children:
-                    child_path = Path(child.path)
-                    if child.is_dir(follow_symlinks=True) and child.name.lower() in SKIP_DIRECTORY_NAMES:
-                        continue
-                    resolved = child_path.resolve(strict=False)
-                    if not is_inside(resolved, root):
-                        continue
-                    entries.append({
-                        "name": child.name,
-                        "path": child_path.relative_to(root).as_posix(),
-                        "is_dir": child.is_dir(follow_symlinks=True),
-                        "extension": child_path.suffix.lower().lstrip("."),
-                    })
-                    if len(entries) > MAX_WORKSPACE_ENTRIES:
-                        break
-            entries.sort(key=lambda entry: (not entry["is_dir"], entry["name"].casefold()))
-            return entries[:MAX_WORKSPACE_ENTRIES], len(entries) > MAX_WORKSPACE_ENTRIES
-
-        try:
-            entries, truncated = await asyncio.to_thread(list_entries)
-        except PermissionError as exc:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Permission denied while listing this directory: {exc}",
-            ) from exc
-        except OSError as exc:
-            logger.exception("Could not list workspace directory")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not list this directory: {exc}",
-            ) from exc
-        return {"path": path, "entries": entries, "truncated": truncated}
-
-    @app.get("/api/workspace/file")
-    async def workspace_file(path: str):
-        root = active_workspace_root()
-        file_path = resolve_workspace_path(path, root)
-        if not file_path.exists() or not file_path.is_file():
-            raise HTTPException(status_code=404, detail="Workspace file not found.")
-        try:
-            size = await asyncio.to_thread(lambda: file_path.stat().st_size)
-            if size > MAX_WORKSPACE_PREVIEW_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail="This file is too large to preview (512 KB maximum).",
-                )
-
-            def read_preview():
-                with file_path.open("rb") as source:
-                    return source.read(MAX_WORKSPACE_PREVIEW_BYTES + 1)
-
-            content = await asyncio.to_thread(read_preview)
-        except PermissionError as exc:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Permission denied while reading this file: {exc}",
-            ) from exc
-        except OSError as exc:
-            logger.exception("Could not read workspace preview")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not read this file: {exc}",
-            ) from exc
-        if len(content) > MAX_WORKSPACE_PREVIEW_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="This file is too large to preview (512 KB maximum).",
-            )
-        if b"\0" in content:
-            raise HTTPException(
-                status_code=415,
-                detail="Binary files cannot be shown in the code preview.",
-            )
-        try:
-            text = content.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise HTTPException(
-                status_code=415,
-                detail="This file is not valid UTF-8 text and cannot be previewed.",
-            ) from exc
-        return {
-            "path": path,
-            "name": file_path.name,
-            "content": text,
-            "size": len(content),
-        }
-
-    @app.post("/api/mode")
-    async def set_mode(request: ModeRequest):
-        from .tools import system as system_tools
-
-        if request.mode == "code":
-            if not request.code_directory:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Code mode requires a directory path.",
-                )
-            try:
-                dir_path = Path(request.code_directory).expanduser().resolve(strict=True)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Could not access the selected directory: {exc}",
-                ) from exc
-            if not dir_path.is_dir():
-                raise HTTPException(status_code=422, detail="The selected path is not a directory.")
-            store.set_last_workspace(str(dir_path))
-            app.state.mode = "code"
-            app.state.code_directory = str(dir_path)
-            system_tools.set_workspace(dir_path)
-        else:
-            app.state.mode = "normal"
-            app.state.code_directory = None
-            system_tools.set_workspace(Path("."))
-        return {"mode": app.state.mode, "code_directory": app.state.code_directory}
 
     @app.post("/api/permission")
     async def set_permission(request: PermissionModeRequest):
-        store.set_permission_mode(request.permission)
-        return {"permission": request.permission}
+        if request.permission is None and request.medium_risk_policy is None:
+            raise HTTPException(status_code=422, detail="Specify permission or medium_risk_policy.")
+        if request.permission is not None:
+            store.set_permission_mode(request.permission)
+        if request.medium_risk_policy is not None:
+            store.set_medium_risk_policy(request.medium_risk_policy)
+        return {
+            "permission": store.get_permission_mode(),
+            "medium_risk_policy": store.get_medium_risk_policy(),
+        }
 
     @app.post("/api/auth/create")
     async def create_profile_account(
@@ -1069,12 +867,6 @@ def create_app(
             ) from exc
 
         app.state.client = MindchanClient(
-            base_url=request.base_url.rstrip("/"),
-            api_key=api_key,
-            memory=store,
-            mcp_manager=mcp_manager,
-        )
-        app.state.coding_client = CodingClient(
             base_url=request.base_url.rstrip("/"),
             api_key=api_key,
             memory=store,
@@ -1202,12 +994,51 @@ def create_app(
     @app.get("/api/chats/{session_id}/messages")
     async def chat_messages(session_id: str):
         messages = store.list_messages(session_id)
+        for message in messages:
+            if message["role"] != "assistant":
+                continue
+            existing = {
+                attachment["workspace_path"]
+                for attachment in message["attachments"]
+                if attachment["source"] == "workspace"
+            }
+            discovered = _workspace_references(message["content"])
+            if {item["workspace_path"] for item in discovered} == existing:
+                continue
+            store.add_message_attachments(message["id"], discovered)
+            message["attachments"] = [
+                attachment
+                for attachment in message["attachments"]
+                if attachment["source"] != "workspace"
+            ] + discovered
         return {
             "messages": [
                 {**message, "html": render_markdown(message["content"])}
                 for message in messages
             ]
         }
+
+    @app.get("/api/files/content")
+    async def workspace_file_content(path: str, download: bool = False):
+        return _file_response(_workspace_path(path), download=download)
+
+    @app.get("/api/attachments/{attachment_id}/content")
+    async def attachment_content(attachment_id: int, download: bool = False):
+        attachment = store.get_attachment(attachment_id)
+        if attachment is None:
+            raise HTTPException(status_code=404, detail="Attachment not found.")
+        disposition = "attachment" if download else "inline"
+        encoded_name = quote(attachment["file_name"], safe="")
+        return StreamingResponse(
+            iter((attachment["content"],)),
+            media_type=attachment["mime_type"],
+            headers={
+                "Content-Length": str(len(attachment["content"])),
+                "Content-Disposition": f"{disposition}; filename*=utf-8''{encoded_name}",
+                "Cache-Control": "private, no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.post("/api/markdown")
     async def markdown_preview(request: MarkdownRequest):
@@ -1260,21 +1091,20 @@ def create_app(
 
     @app.post("/api/chat")
     async def chat(request: ChatRequest):
-        client = (
-            app.state.coding_client
-            if app.state.mode == "code" and app.state.coding_client is not None
-            else app.state.client
-        )
+        client = app.state.client
         if client is None:
             raise HTTPException(status_code=409, detail="Configure an LLM connection first.")
         message = request.message.strip()
         if not message:
             raise HTTPException(status_code=422, detail="Message cannot be empty.")
-        if len(set(request.selected_skills)) != len(request.selected_skills):
-            raise HTTPException(status_code=422, detail="Selected skills must be unique.")
         selected_skill_instructions = []
         try:
-            for name in request.selected_skills:
+            canonical_skills = [
+                canonical_skill_name(name) for name in request.selected_skills
+            ]
+            if len(set(canonical_skills)) != len(canonical_skills):
+                raise ValueError("Selected skills must be unique.")
+            for name in canonical_skills:
                 selected_skill_instructions.append((name, load_skill(name)))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1323,18 +1153,19 @@ def create_app(
             usage = {"input_tokens": 0, "output_tokens": 0}
             usage_available = False
 
-            async def request_approval(
-                tool: str,
-                arguments: dict,
-                description: str,
-            ) -> bool:
-                approval_id = uuid.uuid4().hex
+            async def request_approval(approval_request) -> bool:
+                approval_id = approval_request.id
                 approval = _PendingToolApproval(
                     approval_id=approval_id,
-                    tool=tool,
-                    description=description,
-                    arguments=arguments,
+                    tool=approval_request.operation,
+                    description=approval_request.impact,
+                    arguments=approval_request.parameters,
                     decision=asyncio.get_running_loop().create_future(),
+                    risk=approval_request.risk,
+                    operation=approval_request.operation,
+                    target=approval_request.target,
+                    impact=approval_request.impact,
+                    expires_at=approval_request.expires_at,
                 )
                 active_run.pending_approvals[approval_id] = approval
                 broadcast_run_event(
@@ -1342,7 +1173,7 @@ def create_app(
                     {
                         "type": "workflow",
                         "state": "active",
-                        "title": f"Waiting for approval: {tool.replace('_', ' ')}",
+                        "title": f"Waiting for approval: {approval_request.operation.replace('_', ' ')}",
                     },
                 )
                 broadcast_run_event(
@@ -1357,18 +1188,18 @@ def create_app(
                 finally:
                     active_run.pending_approvals.pop(approval_id, None)
 
+            think_splitter = _ThinkTagSplitter()
+
             try:
                 tools_in_progress = {}
                 tool_order = []
-                yield _event(
-                    {
-                        "type": "workflow",
-                        "state": "active",
-                        "title": "Understanding your message",
-                    }
-                )
+                text_emitted = False
+                response_stage_sent = False
+                planning_completed = False
+                reasoning_emitted = False
                 with (
                     use_tool_permission_mode(store.get_permission_mode()),
+                    use_medium_risk_policy(store.get_medium_risk_policy()),
                     use_tool_approval_handler(request_approval),
                 ):
                     result = await client.chat_box(
@@ -1377,34 +1208,64 @@ def create_app(
                         session_id=request.session_id,
                         user_id="dashboard",
                     )
-                text_emitted = False
-                response_stage_sent = False
-                planning_completed = False
                 events = result.stream_events()
                 async for event in events:
                     if event.type == "raw_response_event":
                         if isinstance(event.data, ResponseTextDeltaEvent):
+                            for kind, part in think_splitter.feed(event.data.delta):
+                                if not part:
+                                    continue
+                                if kind == "reasoning":
+                                    reasoning_emitted = True
+                                    yield _event({"type": "reasoning", "text": part})
+                                    continue
+                                if not planning_completed:
+                                    planning_completed = True
+                                    yield _event(
+                                        {
+                                            "type": "workflow",
+                                            "state": "complete",
+                                            "title": "Plan ready",
+                                        }
+                                    )
+                                if not response_stage_sent:
+                                    response_stage_sent = True
+                                    yield _event(
+                                        {
+                                            "type": "workflow",
+                                            "state": "active",
+                                            "title": "Writing response",
+                                        }
+                                    )
+                                text_emitted = True
+                                answer_parts.append(part)
+                                yield _event({"type": "delta", "text": part})
+                        elif isinstance(
+                            event.data,
+                            (
+                                ResponseReasoningSummaryTextDeltaEvent,
+                                ResponseReasoningTextDeltaEvent,
+                            ),
+                        ):
+                            reasoning_emitted = True
                             if not planning_completed:
                                 planning_completed = True
                                 yield _event(
                                     {
                                         "type": "workflow",
                                         "state": "complete",
-                                        "title": "Plan ready",
+                                        "title": "Thinking through the request",
                                     }
                                 )
-                            if not response_stage_sent:
-                                response_stage_sent = True
-                                yield _event(
-                                    {
-                                        "type": "workflow",
-                                        "state": "active",
-                                        "title": "Writing response",
-                                    }
-                                )
-                            text_emitted = True
-                            answer_parts.append(event.data.delta)
-                            yield _event({"type": "delta", "text": event.data.delta})
+                            yield _event({"type": "reasoning", "text": event.data.delta})
+                        elif isinstance(
+                            event.data,
+                            (ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent),
+                        ) and isinstance(event.data.item, ResponseReasoningItem):
+                            reasoning = _extract_reasoning_item_text(event.data.item)
+                            if reasoning and not reasoning_emitted:
+                                reasoning_emitted = True
+                                yield _event({"type": "reasoning", "text": reasoning})
                         elif isinstance(event.data, ResponseCompletedEvent):
                             response_usage = event.data.response.usage
                             if response_usage is not None:
@@ -1421,7 +1282,14 @@ def create_app(
                         )
                     elif event.type == "run_item_stream_event":
                         item = event.item
-                        if item.type == "tool_call_item":
+                        if item.type == "reasoning_item":
+                            reasoning = _extract_reasoning_item_text(
+                                getattr(item, "raw_item", None)
+                            )
+                            if reasoning and not reasoning_emitted:
+                                reasoning_emitted = True
+                                yield _event({"type": "reasoning", "text": reasoning})
+                        elif item.type == "tool_call_item":
                             if not planning_completed:
                                 planning_completed = True
                                 yield _event(
@@ -1447,11 +1315,16 @@ def create_app(
                             if name == "load_skill":
                                 try:
                                     parsed_arguments = json.loads(raw_item.arguments)
-                                    payload["title"] = (
-                                        f"Loading {parsed_arguments.get('name', 'skill')} skill"
+                                    skill_name = canonical_skill_name(
+                                        parsed_arguments.get("name", "")
                                     )
-                                    payload["skill"] = parsed_arguments.get("name")
-                                except (AttributeError, json.JSONDecodeError):
+                                    payload["title"] = f"Loading {skill_name} skill"
+                                    payload["skill"] = skill_name
+                                except (
+                                    AttributeError,
+                                    ValueError,
+                                    json.JSONDecodeError,
+                                ):
                                     payload["skill"] = None
                             tools_in_progress[tool_key] = name
                             tool_order.append(tool_key)
@@ -1476,20 +1349,45 @@ def create_app(
                                     "detail": _message_preview(item.output),
                                 }
                             )
+                for kind, part in think_splitter.flush():
+                    if not part:
+                        continue
+                    if kind == "reasoning":
+                        yield _event({"type": "reasoning", "text": part})
+                    else:
+                        text_emitted = True
+                        answer_parts.append(part)
+                        yield _event({"type": "delta", "text": part})
                 if not text_emitted and isinstance(result.final_output, str):
-                    answer_parts.append(result.final_output)
-                    yield _event({"type": "delta", "text": result.final_output})
-                store.save_message(
+                    final_output = result.final_output
+                    if final_output.startswith("<think>"):
+                        close = final_output.find("</think>")
+                        if close != -1:
+                            yield _event(
+                                {
+                                    "type": "reasoning",
+                                    "text": final_output[7:close],
+                                }
+                            )
+                            final_output = final_output[close + 8:].lstrip()
+                    if final_output:
+                        answer_parts.append(final_output)
+                        yield _event({"type": "delta", "text": final_output})
+                answer_text = "".join(answer_parts)
+                message_id = store.save_message(
                     request.session_id,
                     "assistant",
-                    "".join(answer_parts),
+                    answer_text,
+                    attachments=_workspace_references(answer_text),
                     usage=usage if usage_available else None,
                 )
                 assistant_saved = True
+                saved_message = store.get_message(message_id)
                 yield _event(
                     {
                         "type": "markdown",
-                        "html": render_markdown("".join(answer_parts)),
+                        "html": render_markdown(answer_text),
+                        "attachments": saved_message["attachments"],
                     }
                 )
                 context = await store.context_usage(request.session_id)
@@ -1517,10 +1415,12 @@ def create_app(
                         async for _ in events:
                             pass
                 if answer_parts and not assistant_saved:
+                    answer_text = "".join(answer_parts)
                     store.save_message(
                         request.session_id,
                         "assistant",
-                        "".join(answer_parts),
+                        answer_text,
+                        attachments=_workspace_references(answer_text),
                         usage=usage if usage_available else None,
                     )
                 raise
@@ -1549,6 +1449,8 @@ def create_app(
                         _record_run_workflow(active_run, event)
                     elif event["type"] == "delta":
                         active_run.partial_text += event["text"]
+                    elif event["type"] == "reasoning":
+                        active_run.reasoning_text += event["text"]
                     for queue in tuple(active_run.subscribers):
                         queue.put_nowait(payload)
             finally:

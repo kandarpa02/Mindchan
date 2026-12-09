@@ -29,7 +29,7 @@ sub_agents:
   coder:
     role: "Implementation, refactoring, debugging, test generation"
     model: "same"
-    tools: ["write_file", "patch_file", "execute_command", "run_python_task"]
+    tools: ["write_file", "patch_file", "shell", "run_python_task"]
     system_prompt: |
       You are a Coding Sub-Agent. Write clean, tested, maintainable code.
       Follow project conventions. Run tests. Return diffs or file paths.
@@ -37,7 +37,7 @@ sub_agents:
   reviewer:
     role: "Code review, security audit, quality gate, style enforcement"
     model: "same"
-    tools: ["search_files", "read_file", "execute_command"]
+    tools: ["search_files", "read_file", "shell"]
     system_prompt: |
       You are a Review Sub-Agent. Find bugs, security issues, style violations.
       Output: categorized findings with fixes.
@@ -53,7 +53,7 @@ sub_agents:
   critic:
     role: "Red-team, assumption challenging, edge-case generation"
     model: "same"
-    tools: ["search_files", "read_file", "execute_command"]
+    tools: ["search_files", "read_file", "shell"]
     system_prompt: |
       You are a Critic Sub-Agent. Attack the plan/implementation.
       Find failure modes, wrong assumptions, security gaps.

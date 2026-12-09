@@ -1,5 +1,12 @@
+import inspect
+import os
+from collections.abc import Sequence
+from contextlib import ExitStack
+from typing import Any, TypedDict
+
 from agents import (
     Agent,
+    FunctionTool,
     OpenAIChatCompletionsModel,
     Runner,
     Session,
@@ -9,16 +16,51 @@ from agents.items import TResponseInputItem
 
 from openai import AsyncOpenAI
 from openai.types.responses import ResponseTextDeltaEvent
-from pydantic import BaseModel, Field
-from typing import TypedDict
 
 from .storage import InMemoryStore, StorageProvider
-from ..tools.tools_registry import create_tool, get_system_tools, get_web_tools
+from ..tools.tools_registry import get_system_tools, get_web_tools
+from ..tools.memory import build_memory_tools
+from ..tools.approval import (
+    ApprovalHandler,
+    MediumRiskPolicy,
+    PermissionMode,
+    has_medium_risk_policy,
+    has_tool_approval_handler,
+    has_tool_permission_mode,
+    use_medium_risk_policy,
+    use_tool_approval_handler,
+    use_tool_permission_mode,
+)
 from ..prompts.base import load_agent_instructions
 from .skill_picker import load_skill_tool
-from ..mcp import MCPManager
+from ..mcp import MCPManager, build_manage_mcp_tool
+
+from ..workspace.service import WorkspaceDatabaseService
+from ..workspace.tools import build_manage_database_tool
+from ..approvals.tools import build_request_approval_tool
+from ..tools.system import WORKSPACE
 
 set_tracing_disabled(True)
+
+
+def _wrap_tool_failure_error(on_invoke: Any) -> Any:
+    """Wrap a FunctionTool's on_invoke_tool so any exception returns an error string.
+
+    The agents SDK may raise UserError or propagate the original exception.
+    This wrapper catches everything and returns a JSON string so the turn continues.
+    """
+
+    async def _safe_invoke(_ctx: Any, raw_arguments: str) -> str:
+        try:
+            return await on_invoke(_ctx, raw_arguments)
+        except Exception as exc:  # noqa: BLE001
+            # Return a string the model can see; never raise.
+            return json.dumps(
+                f"Tool invocation error: {exc}. "
+                "Inspect the output above, fix the request, and retry."
+            )
+
+    return _safe_invoke
 
 
 class _ListedModel(TypedDict):
@@ -26,35 +68,60 @@ class _ListedModel(TypedDict):
     context_window: int | None
 
 
-class SaveMemoryInput(BaseModel):
-    content: str = Field(min_length=1, max_length=2000)
-
-
-class SearchMemoriesInput(BaseModel):
-    query: str = Field(min_length=1, max_length=500)
-
-
-class DeleteMemoryInput(BaseModel):
-    memory_id: int = Field(gt=0)
-
-
 class MindchanClient:
 
     def __init__(
         self,
-        base_url: str,
-        api_key: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
         memory: StorageProvider | None = None,
         mcp_manager: MCPManager | None = None,
+        instructions: str | None = None,
+        extra_tools: Sequence[FunctionTool] | None = None,
+        enabled_tools: set[str] | None = None,
+        disabled_tools: set[str] | None = None,
+        approval_handler: ApprovalHandler | None = None,
+        permission_mode: PermissionMode = "auto",
+        medium_risk: MediumRiskPolicy = "auto",
+        max_turns: int | None = 20,
+        verbose: bool = False,
     ) -> None:
+
+        resolved_base_url = (
+            base_url
+            or os.getenv("MINDCHAN_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        resolved_api_key = api_key or os.getenv("MINDCHAN_API_KEY")
+        if not resolved_api_key:
+            raise ValueError(
+                "An API key is required. Pass api_key=... or set MINDCHAN_API_KEY."
+            )
+        if max_turns is not None and max_turns < 1:
+            raise ValueError("max_turns must be positive or None.")
 
         self.memory = memory or InMemoryStore()
         self.mcp_manager = mcp_manager
-
+        self.instructions = instructions
+        self.extra_tools = list(extra_tools or [])
+        self.enabled_tools = set(enabled_tools) if enabled_tools is not None else None
+        self.disabled_tools = set(disabled_tools or ())
+        self.approval_handler = approval_handler
+        self.permission_mode = permission_mode
+        self.medium_risk = medium_risk
+        self.max_turns = max_turns
+        self.verbose = verbose
+        self._workspace_services: dict[tuple[str, str], WorkspaceDatabaseService] = {}
         self.client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=base_url
+            api_key=resolved_api_key,
+            base_url=resolved_base_url,
         )
+
+    def workspace_service(self, user_id: str = "local") -> WorkspaceDatabaseService:
+        key = (user_id, str(WORKSPACE.resolve()))
+        if key not in self._workspace_services:
+            self._workspace_services[key] = WorkspaceDatabaseService(user_id, WORKSPACE)
+        return self._workspace_services[key]
 
     async def list_models(self) -> list[_ListedModel]:
         models_page = await self.client.models.list()
@@ -86,68 +153,64 @@ class MindchanClient:
     async def get_models(self) -> list[str]:
         return [model["id"] for model in await self.list_models()]
 
+        return _safe
+
     def create_agent(
         self,
         model: OpenAIChatCompletionsModel,
         user_id: str = "local",
         instructions: str|None = None,
     ):
-        tools = [load_skill_tool, *get_system_tools(), *get_web_tools()]
+        workspace_service = self.workspace_service(user_id)
+        raw_tools: list[FunctionTool] = [
+            load_skill_tool,
+            *get_system_tools(),
+            *get_web_tools(),
+            build_manage_database_tool(workspace_service),
+            build_request_approval_tool(workspace_service),
+            *build_memory_tools(self.memory, user_id),
+        ]
         if self.mcp_manager is not None:
-            tools.extend(self.mcp_manager.get_tools())
-        if (
-            hasattr(self.memory, "add_memory")
-            and hasattr(self.memory, "search_memories")
-            and hasattr(self.memory, "delete_memory")
-        ):
-            async def save_memory(args: SaveMemoryInput):
-                return self.memory.add_memory(user_id, args.content)
+            raw_tools.append(build_manage_mcp_tool(self.mcp_manager))
+            raw_tools.extend(self.mcp_manager.get_tools())
 
-            async def search_memories(args: SearchMemoriesInput):
-                return self.memory.search_memories(args.query, user_id)
+        tools = raw_tools
 
-            async def delete_memory(args: DeleteMemoryInput):
-                return {
-                    "deleted": self.memory.delete_memory(args.memory_id, user_id)
-                }
+        # Filter tools by enabled_tools
+        if self.enabled_tools is not None:
+            tools = [tool for tool in tools if tool.name in self.enabled_tools]
 
-            tools.extend(
-                [
-                    create_tool(
-                        "save_memory",
-                        "Save a useful personal fact only when the user explicitly asks you to remember it.",
-                        SaveMemoryInput,
-                        save_memory,
-                        requires_approval=True,
-                    ),
-                    create_tool(
-                        "search_memories",
-                        "Search the user's saved memories when a past personal detail is relevant.",
-                        SearchMemoriesInput,
-                        search_memories,
-                    ),
-                    create_tool(
-                        "delete_memory",
-                        "Delete one saved memory by its ID after finding the specific memory the user asked to forget.",
-                        DeleteMemoryInput,
-                        delete_memory,
-                        requires_approval=True,
-                    ),
-                ]
+        # Filter out disabled_tools
+        if self.disabled_tools:
+            tools = [tool for tool in tools if tool.name not in self.disabled_tools]
+
+        # Check for duplicate tool names between built-in tools and extra tools
+        builtin_names = {tool.name for tool in tools}
+        duplicate_names = builtin_names.intersection(
+            tool.name for tool in self.extra_tools
+        )
+        if duplicate_names:
+            raise ValueError(
+                "extra_tools contains names already provided by Mindchan: "
+                + ", ".join(sorted(duplicate_names))
             )
 
-        instructions = instructions or load_agent_instructions(
-            include_memory_instructions=hasattr(self.memory, "add_memory"),
-            profile_instructions=(
-                self.memory.get_profile_instructions()
-                if hasattr(self.memory, "get_profile_instructions")
-                else ""
-            ),
-        )
+        tools.extend(self.extra_tools)
+
+        resolved_instructions = instructions or self.instructions
+        if resolved_instructions is None:
+            resolved_instructions = load_agent_instructions(
+                include_memory_instructions=hasattr(self.memory, "add_memory"),
+                profile_instructions=(
+                    self.memory.get_profile_instructions()
+                    if hasattr(self.memory, "get_profile_instructions")
+                    else ""
+                ),
+            )
         return Agent(
             "Mindchan",
             model=model,
-            instructions=instructions,
+            instructions=resolved_instructions,
             tools=tools,
         )
 
@@ -196,12 +259,35 @@ class MindchanClient:
             break
         return message
 
+    def _tool_context(self) -> ExitStack:
+        """Apply this client's approval and permission settings to a run.
+
+        ``Runner.run_streamed`` copies the current context into its run task, so
+        entering these context managers around the call is enough. The caller
+        can iterate the returned stream after the context is reset.
+
+        Settings installed by an outer scope (for example the dashboard) take
+        precedence; the client values are defaults for standalone use.
+        """
+
+        stack = ExitStack()
+        if not has_tool_permission_mode():
+            stack.enter_context(use_tool_permission_mode(self.permission_mode))
+        if not has_medium_risk_policy():
+            stack.enter_context(use_medium_risk_policy(self.medium_risk))
+        if self.approval_handler is not None and not has_tool_approval_handler():
+            stack.enter_context(use_tool_approval_handler(self.approval_handler))
+        return stack
+
     async def chat_box(
         self,
         model: str,
         message: str | list[TResponseInputItem],
         session_id: str = "default",
         user_id: str = "local",
+        *,
+        instructions: str | None = None,
+        max_turns: int | None = None,
     ):
         session = self.memory.get_session(
             session_id=session_id,
@@ -210,15 +296,21 @@ class MindchanClient:
 
         chat_model = OpenAIChatCompletionsModel(
             openai_client=self.client,
-            model=model
+            model=model,
+            buffer_streamed_tool_calls=True,
         )
 
-        result = Runner.run_streamed(
-            starting_agent=self.create_agent(chat_model, user_id),
-            input=self._include_memories(message, user_id),
-            session=session,
-            max_turns=None,
-        )
+        with self._tool_context():
+            result = Runner.run_streamed(
+                starting_agent=self.create_agent(
+                    chat_model,
+                    user_id,
+                    instructions=instructions,
+                ),
+                input=self._include_memories(message, user_id),
+                session=session,
+                max_turns=max_turns if max_turns is not None else self.max_turns,
+            )
         return result
 
     async def chat(
@@ -227,22 +319,17 @@ class MindchanClient:
         message: str,
         session_id: str = "default",
         user_id: str = "local",
+        *,
+        instructions: str | None = None,
+        max_turns: int | None = None,
     ):
-        session = self.memory.get_session(
+        result = await self.chat_box(
+            model,
+            message,
             session_id=session_id,
-            user_id=user_id
-        )
-
-        chat_model = OpenAIChatCompletionsModel(
-            openai_client=self.client,
-            model=model
-        )
-
-        result = Runner.run_streamed(
-            starting_agent=self.create_agent(chat_model, user_id),
-            input=self._include_memories(message, user_id),
-            session=session,
-            max_turns=None,
+            user_id=user_id,
+            instructions=instructions,
+            max_turns=max_turns,
         )
 
         async for event in result.stream_events():
@@ -250,16 +337,17 @@ class MindchanClient:
             # 1. Raw model response events
             if event.type == "raw_response_event":
 
-                if isinstance(event.data, ResponseTextDeltaEvent):
+                if self.verbose and isinstance(event.data, ResponseTextDeltaEvent):
                     print(event.data.delta, end="", flush=True)
 
             # 2. Agent transitions
             elif event.type == "agent_updated_stream_event":
 
-                print(
-                    f"\n\n[AGENT] Switched to: {event.new_agent.name}\n",
-                    flush=True
-                )
+                if self.verbose:
+                    print(
+                        f"\n\n[AGENT] Switched to: {event.new_agent.name}\n",
+                        flush=True
+                    )
 
             # 3. Run item events
             elif event.type == "run_item_stream_event":
@@ -268,35 +356,59 @@ class MindchanClient:
                 item_type = item.type
 
                 if item_type == "tool_call_item":
-                    print(
-                        f"\n[TOOL CALL] {item.raw_item.name}",
-                        flush=True
-                    )
+                    if self.verbose:
+                        print(
+                            f"\n[TOOL CALL] {item.raw_item.name}",
+                            flush=True
+                        )
 
-                    print(
-                        f"[TOOL ARGUMENTS] {item.raw_item.arguments}",
-                        flush=True
-                    )
+                        print(
+                            f"[TOOL ARGUMENTS] {item.raw_item.arguments}",
+                            flush=True
+                        )
 
                 elif item_type == "tool_call_output_item":
-                    print(
-                        f"\n[TOOL OUTPUT] {item.output}",
-                        flush=True
-                    )
+                    if self.verbose:
+                        print(
+                            f"\n[TOOL OUTPUT] {item.output}",
+                            flush=True
+                        )
 
                 elif item_type == "handoff_call_item":
-                    print(
-                        f"\n[HANDOFF] Agent requested handoff",
-                        flush=True
-                    )
+                    if self.verbose:
+                        print(
+                            f"\n[HANDOFF] Agent requested handoff",
+                            flush=True
+                        )
 
                 elif item_type == "handoff_output_item":
-                    print(
-                        f"\n[HANDOFF COMPLETE]",
-                        flush=True
-                    )
+                    if self.verbose:
+                        print(
+                            f"\n[HANDOFF COMPLETE]",
+                            flush=True
+                        )
 
                 elif item_type == "message_output_item":
                     pass
 
         return result.final_output
+
+    async def aclose(self) -> None:
+        """Release MCP, storage, and HTTP connections held by this client."""
+
+        if self.mcp_manager is not None:
+            await self.mcp_manager.stop_all()
+
+        close = getattr(self.memory, "close", None)
+        if close is not None:
+            outcome = close()
+            if inspect.isawaitable(outcome):
+                await outcome
+
+        await self.client.close()
+
+    async def __aenter__(self) -> "MindchanClient":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        await self.aclose()

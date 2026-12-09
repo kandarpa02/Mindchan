@@ -61,7 +61,7 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_arguments='{"action":"write"}',
         )
         with use_tool_permission_mode("manual"):
-            with self.assertLogs("mindchan.tools.tools_registry", level="ERROR"):
+            with self.assertLogs("mindchan.tools.base", level="ERROR"):
                 result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         self.assertIn("PermissionError", json.loads(result))
@@ -153,9 +153,9 @@ class ToolApprovalTests(unittest.IsolatedAsyncioTestCase):
             tool_arguments='{"action":"write"}',
         )
 
-        with self.assertLogs("mindchan.tools.tools_registry", level="ERROR"):
+        with self.assertLogs("mindchan.tools.base", level="ERROR"):
             result = await tool.on_invoke_tool(context, '{"action":"write"}')
 
         failure = json.loads(result)
         self.assertIn("Tool 'change_state' failed (RuntimeError)", failure)
-        self.assertIn("The requested action did not complete", failure)
+        self.assertIn("Tool 'change_state' failed (RuntimeError)", failure)

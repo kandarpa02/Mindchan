@@ -1,12 +1,9 @@
 from __future__ import annotations
-import json
-import logging
-from collections.abc import Awaitable, Callable
+
 from pydantic import BaseModel
 from agents import FunctionTool
-from typing import Any, TypeVar
 
-from .approval import request_tool_approval
+from .base import create_tool
 from . import system as system_tools
 from .system import (
     ReadFileArgs, read_file,
@@ -16,7 +13,6 @@ from .system import (
     DeleteDirectoryArgs, delete_directory,
     SearchFilesArgs, search_files,
     ListDirectoryArgs, list_directory,
-    ExecuteCommandArgs, execute_command,
     PatchFileArgs, patch_file,
     ProcessManageArgs, process_manage,
     is_inside, readable_roots, resolve_path,
@@ -25,58 +21,7 @@ from .system import (
 from .todo_tool import todo_write
 
 from .python_task import PythonTaskArgs, run_python_task
-
-ArgsT = TypeVar("ArgsT", bound=BaseModel)
-logger = logging.getLogger(__name__)
-
-
-def create_tool(
-    name: str,
-    description: str,
-    schema: type[ArgsT],
-    handler: Callable[[ArgsT], Awaitable[Any]],
-    output_schema: dict[str, Any] | None = None,
-    requires_approval: bool | Callable[[ArgsT], bool] = False,
-) -> FunctionTool:
-
-    async def invoke(_ctx: Any, raw_arguments: str) -> str:
-        try:
-            args = schema.model_validate_json(raw_arguments)
-            should_request_approval = (
-                requires_approval(args)
-                if callable(requires_approval)
-                else requires_approval
-            )
-            if should_request_approval:
-                if not await request_tool_approval(
-                    name,
-                    args.model_dump(mode="json"),
-                    description,
-                ):
-                    return json.dumps(
-                        f"User denied this {name.replace('_', ' ')} action."
-                    )
-            result = await handler(args)
-            return json.dumps(result)
-        except Exception as exc:
-            logger.exception("Tool %s failed", name)
-            detail = str(exc).strip() or "No additional error details were provided."
-            return json.dumps(
-                f"Tool '{name}' failed ({type(exc).__name__}): {detail} "
-                "The requested action did not complete. Do not retry the same "
-                "operation; try one supported alternative only if it preserves "
-                "the user's intent and permissions. Otherwise explain this "
-                "blocker clearly and stop."
-            )
-
-    return FunctionTool(
-        name=name,
-        description=description,
-        params_json_schema=schema.model_json_schema(),
-        on_invoke_tool=invoke,
-        strict_json_schema=False,
-        output_json_schema=output_schema
-    )
+from .shell import ShellArgs, run_shell
 
 
 def get_system_tools() -> list[FunctionTool]:
@@ -110,7 +55,7 @@ def get_system_tools() -> list[FunctionTool]:
             "create_directory",
             (
                 "Create a directory and any missing parent directories inside "
-                "the Mindchan workspace only. Use this instead of execute_command "
+                "the Mindchan workspace only. Use this instead of shell "
                 "or shell commands for directory creation."
             ),
             CreateDirectoryArgs,
@@ -124,7 +69,7 @@ def get_system_tools() -> list[FunctionTool]:
                 "Delete one file inside the Mindchan workspace. The path may be "
                 "workspace-relative or absolute, but absolute paths outside "
                 "the workspace are rejected. Directories cannot be deleted. "
-                "Use this instead of execute_command for file deletion."
+                "Use this instead of shell for file deletion."
             ),
             DeleteFileArgs,
             delete_file,
@@ -179,23 +124,22 @@ def get_system_tools() -> list[FunctionTool]:
         ),
 
         create_tool(
-            "execute_command",
+            "shell",
             (
-                "Execute an allowlisted command with the Mindchan workspace "
-                "as its working directory. This is not an OS sandbox; "
-                "commands may access files outside the workspace. This runs "
-                "an executable directly, not through a shell; the executable "
-                "must exist on the host. The command argument must be an "
-                "array of argv strings, such as ['ls', '-la', 'python_tasks'], "
-                "not one shell-command string. Use delete_file for workspace "
-                "file deletion. Use write_file, patch_file, delete_file, "
-                "create_directory, and delete_directory for all workspace "
-                "file and directory changes; execute_command is for running "
-                "programs and checks, not filesystem changes."
+                "Run commands through the host's native shell (PowerShell on "
+                "Windows, sh on other platforms), with the same permissions as "
+                "the Mindchan OS user. Supports pipes, redirection, environment "
+                "variables, command chaining, package managers, system utilities, "
+                "and paths inside or outside the workspace. The command is one "
+                "shell command string, not an argv array. Set workdir when needed. "
+                "This is not a sandbox and does not bypass UAC or elevate privileges. "
+                "Prefer this for installations, development, and ordinary host tasks."
             ),
-            ExecuteCommandArgs,
-            execute_command,
+            ShellArgs,
+            run_shell,
             requires_approval=True,
+            risk="high",
+            target=lambda args: args.workdir or str(system_tools.WORKSPACE),
         ),
 
         create_tool(
@@ -252,13 +196,13 @@ def _has_external_read_roots(_: BaseModel) -> bool:
     return any(not is_inside(root.resolve(), workspace) for root in readable_roots())
 
 
-from .web.browser_service import browser_action
-from .web.schemas import BrowserArgs, WebArgs
-from .web.web_service import fetch_webpage, search_web
-
-
 def get_web_tools():
     """Build Mindchan's two top-level web tools using its shared tool factory."""
+
+    # Web parsing and search are base dependencies. Browser (Playwright) is an
+    # optional extra, so import it only when the browser tool is actually used.
+    from .web.schemas import BrowserArgs, WebArgs
+    from .web.web_service import fetch_webpage, search_web
 
     async def web_handler(args: WebArgs) -> str:
         if args.action == "search":
@@ -266,6 +210,17 @@ def get_web_tools():
         if args.action == "fetch":
             return await fetch_webpage(args.url)
         return "Unsupported web action."
+
+    async def browser_handler(args: BrowserArgs) -> str:
+        try:
+            from .web.browser_service import browser_action
+        except ImportError:
+            return (
+                "Browser tool is unavailable. Install the browser extra with "
+                "`pip install \"mindchan[browser]\"`, then run "
+                "`playwright install chromium`."
+            )
+        return await browser_action(args)
 
     return [
         create_tool(
@@ -291,6 +246,6 @@ def get_web_tools():
                 "JavaScript runs only in the current webpage, not in Python or a shell."
             ),
             BrowserArgs,
-            browser_action,
+            browser_handler,
         ),
     ]

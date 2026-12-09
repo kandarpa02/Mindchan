@@ -81,6 +81,8 @@ async def validate_browser_url(url: str, workspace: Path) -> str:
         raise ValueError("File URL must point to an existing workspace file") from exc
 
     root = workspace.resolve()
+    from ...workspace.paths import assert_not_protected, database_root
+    assert_not_protected(path, database_root(workspace))
     if not path.is_file():
         raise ValueError("File URL must point to a file")
     try:

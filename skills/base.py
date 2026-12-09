@@ -26,12 +26,32 @@ SKILL_ALIASES = {
 _FRONTMATTER_PATTERN = re.compile(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", re.DOTALL)
 
 
-def _read_skill_metadata(name: str) -> tuple[str, str]:
-    normalized_name = SKILL_ALIASES.get(name, name)
-    path = SKILL_DICT.get(normalized_name)
+def normalize_skill_name(name: str) -> str:
+    """Return a forgiving key for matching skill names typed in the composer."""
+    return re.sub(r"[\s_]+", "-", name.strip().lower())
 
-    if path is None:
+
+def canonical_skill_name(name: str) -> str:
+    normalized_name = normalize_skill_name(name)
+    canonical_name = normalized_name
+    if canonical_name not in SKILL_DICT:
+        canonical_name = SKILL_ALIASES.get(canonical_name, canonical_name)
+    if canonical_name not in SKILL_DICT:
+        underscored_name = canonical_name.replace("-", "_")
+        matching_names = [
+            skill_name for skill_name in SKILL_DICT
+            if skill_name.replace("-", "_") == underscored_name
+        ]
+        if len(matching_names) == 1:
+            canonical_name = matching_names[0]
+    if canonical_name not in SKILL_DICT:
         raise ValueError(f"Unknown skill: {name}")
+    return canonical_name
+
+
+def _read_skill_metadata(name: str) -> tuple[str, str]:
+    normalized_name = canonical_skill_name(name)
+    path = SKILL_DICT[normalized_name]
 
     if not path.is_file():
         raise FileNotFoundError(f"Skill documentation not found: {path}")
@@ -65,11 +85,15 @@ def _read_skill_metadata(name: str) -> tuple[str, str]:
     return description.strip(), content
 
 
-def list_skills() -> list[dict[str, str]]:
+def list_skills() -> list[dict]:
     skills = []
     for name in SKILL_DICT:
         description, _ = _read_skill_metadata(name)
-        skills.append({"name": name, "description": description})
+        aliases = sorted(
+            alias for alias, canonical_name in SKILL_ALIASES.items()
+            if canonical_name == name
+        )
+        skills.append({"name": name, "description": description, "aliases": aliases})
     return skills
 
 

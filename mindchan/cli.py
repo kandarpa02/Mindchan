@@ -1,6 +1,4 @@
-import hashlib
 import json
-import re
 import threading
 import time
 import webbrowser
@@ -13,8 +11,18 @@ from pydantic import ValidationError
 from .dashboard import DATABASE_PATH, create_app
 from .agents.storage import SQLiteStore
 from .mcp import MCPManager, MCPServerConfig
+from .mcp.config import configs_from_payload, read_configs, write_configs
+
+class _MCPGroup(typer.core.TyperGroup):
+    def parse_args(self, ctx, args):
+        if len(args) == 1 and args[0].lower().endswith(".json"):
+            args = ["import", *args]
+        return super().parse_args(ctx, args)
+
 
 app = typer.Typer(no_args_is_help=True, help="Mindchan assistant commands.")
+mcp_app = typer.Typer(no_args_is_help=True, help="Install and manage MCP servers.", cls=_MCPGroup)
+app.add_typer(mcp_app, name="mcp")
 
 
 def _handle_expected_windows_disconnect(loop, context: dict) -> None:
@@ -60,6 +68,7 @@ def main(
             typer.echo(ctx.get_help())
         return
 
+
     database_path = DATABASE_PATH.expanduser().resolve()
     if not typer.confirm(
         f"Delete the dashboard database at {database_path} and create a fresh one? Close Mindchan first.",
@@ -86,16 +95,27 @@ def main(
 
 @app.command()
 def dashboard(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Host/IP to bind. Use 0.0.0.0 for LAN access.",
+    ),
     port: int = typer.Option(3940, help="Dashboard port."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open the dashboard in your browser."),
 ):
     """Start the local Mindchan chat dashboard."""
-    url = f"http://127.0.0.1:{port}"
+    browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    if ":" in browser_host and not browser_host.startswith("["):
+        browser_host = f"[{browser_host}]"
+    url = f"http://{browser_host}:{port}"
     typer.echo(f"Mindchan dashboard: {url}")
+    if host in {"0.0.0.0", "::"}:
+        typer.echo("LAN mode: devices on your network can access Mindchan.")
+        typer.echo("Only enable this on a trusted network; anyone who can reach it can use your profile and tools.")
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(),
-            host="127.0.0.1",
+            create_app(allow_remote=(host not in {"127.0.0.1", "localhost", "::1"})),
+            host=host,
             port=port,
             loop="mindchan.cli:_dashboard_loop_factory",
         )
@@ -114,17 +134,21 @@ def dashboard(
 
 def _read_mcp_configs(config_path: Path, multiple: bool) -> list[MCPServerConfig]:
     try:
-        if not multiple:
-            return [MCPServerConfig.from_file(config_path)]
-
         payload = json.loads(config_path.read_text(encoding="utf-8"))
-        entries = payload.get("servers") if isinstance(payload, dict) else payload
-        if not isinstance(entries, list) or not entries:
-            raise ValueError(
-                "A multi-server config must be a non-empty JSON array or an "
-                "object with a non-empty 'servers' array."
+        if isinstance(payload, list):
+            configs = [MCPServerConfig.model_validate(entry) for entry in payload]
+        elif isinstance(payload, dict):
+            configs = (
+                [MCPServerConfig.from_file(config_path)]
+                if "command" in payload and "mcpServers" not in payload
+                else configs_from_payload(payload)
             )
-        configs = [MCPServerConfig.model_validate(entry) for entry in entries]
+        else:
+            raise ValueError("MCP configuration must be a JSON object.")
+        if not configs:
+            raise ValueError("No MCP servers found in configuration.")
+        if not multiple and len(configs) != 1:
+            raise ValueError("Provide exactly one server or use mcp-list.")
     except ValidationError as exc:
         details = "; ".join(
             f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
@@ -142,18 +166,13 @@ def _read_mcp_configs(config_path: Path, multiple: bool) -> list[MCPServerConfig
     return configs
 
 
-def _mcp_config_filename(name: str) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_") or "server"
-    suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
-    return f"mindchan-mcp-{safe_name[:64]}-{suffix}.json"
-
-
 def _install_mcp_configs(configs: list[MCPServerConfig]) -> list[Path]:
     manager = MCPManager()
-    config_dir = manager.config_dir
-    existing_names = {
-        config.name.casefold() for config in manager.load_configs()
-    }
+    try:
+        existing = read_configs(manager.config_dir, include_disabled=True)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"Could not read installed MCP config: {exc}") from exc
+    existing_names = {config.name.casefold() for config in existing}
     incoming_names = [config.name.casefold() for config in configs]
     if len(incoming_names) != len(set(incoming_names)):
         raise typer.BadParameter("MCP config list contains duplicate server names.")
@@ -162,46 +181,15 @@ def _install_mcp_configs(configs: list[MCPServerConfig]) -> list[Path]:
         raise typer.BadParameter(
             f"MCP server already configured: {', '.join(duplicates)}"
         )
-
-    destinations = [
-        config_dir / _mcp_config_filename(config.name)
-        for config in configs
-    ]
-    if any(path.exists() for path in destinations):
-        raise typer.BadParameter(
-            "An MCP config file already exists. Remove or edit it before importing."
-        )
-
     try:
-        config_dir.mkdir(parents=True, exist_ok=True)
+        destination = write_configs(manager.config_dir, [*existing, *configs])
     except OSError as exc:
-        raise typer.BadParameter(
-            f"Could not create MCP config directory {config_dir}: {exc}"
-        ) from exc
-
-    created: list[Path] = []
-    try:
-        for config, destination in zip(configs, destinations):
-            with destination.open("x", encoding="utf-8") as config_file:
-                created.append(destination)
-                config_file.write(config.model_dump_json(indent=2))
-                config_file.write("\n")
-    except OSError as exc:
-        cleanup_errors = []
-        for path in reversed(created):
-            try:
-                path.unlink()
-            except OSError as cleanup_error:
-                cleanup_errors.append(f"{path}: {cleanup_error}")
-        details = f"Could not install MCP configs: {exc}"
-        if cleanup_errors:
-            details += f" Cleanup failed for: {'; '.join(cleanup_errors)}"
-        raise typer.BadParameter(details) from exc
-    return destinations
+        raise typer.BadParameter(f"Could not install MCP configs: {exc}") from exc
+    return [destination for _ in configs]
 
 
-@app.command()
-def mcp(
+@mcp_app.command("import", hidden=True)
+def mcp_import(
     config_file: Path = typer.Argument(
         ...,
         exists=True,
@@ -218,7 +206,7 @@ def mcp(
     typer.echo("Restart the Mindchan dashboard to connect to it.")
 
 
-@app.command("mcp-list")
+@mcp_app.command("list")
 def mcp_list(
     configs_file: Path = typer.Argument(
         ...,
@@ -236,3 +224,72 @@ def mcp_list(
     for config in configs:
         typer.echo(f"  {config.name}")
     typer.echo("Restart the Mindchan dashboard to connect to them.")
+
+
+@mcp_app.command(
+    "add",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "allow_interspersed_args": True,
+    },
+)
+def mcp_add(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Name for the MCP server."),
+    command: list[str] | None = typer.Argument(
+        None,
+        help="Executable and arguments after --, e.g. -- npx -y server-package",
+        metavar="-- COMMAND [ARGS]...",
+    ),
+    env: list[str] = typer.Option(
+        [],
+        "--env",
+        "-e",
+        help="Environment variable NAME=VALUE; repeat for multiple values.",
+    ),
+    timeout: float = typer.Option(30.0, "--timeout", min=0.001),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing server."),
+) -> None:
+    """Add an MCP server: mindchan mcp add sculta -- npx -y -p sculta-3d sculta-mcp"""
+    argv = [*(command or []), *ctx.args]
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1:]
+    while argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        typer.echo(
+            "Provide the executable after --, for example: "
+            "mindchan mcp add sculta -- npx -y -p sculta-3d sculta-mcp",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    environment = {}
+    for item in env:
+        key, separator, value = item.partition("=")
+        if not separator or not key:
+            raise typer.BadParameter("--env expects NAME=VALUE.")
+        environment[key] = value
+    config = MCPServerConfig(
+        name=name,
+        command=argv[0],
+        args=argv[1:],
+        env=environment,
+        timeout=timeout,
+    )
+    if overwrite:
+        manager = MCPManager()
+        existing = [
+            item for item in read_configs(manager.config_dir, include_disabled=True)
+            if item.name.casefold() != name.casefold()
+        ]
+        destination = write_configs(manager.config_dir, [*existing, config])
+    else:
+        destination = _install_mcp_configs([config])[0]
+    typer.echo(f"Added MCP server '{name}' to {destination}.")
+    typer.echo("Restart the Mindchan dashboard to connect to it.")
+
+
+# Keep the original mcp-list command available without the mcp group prefix.
+_original_mcp_list = mcp_list
+app.command("mcp-list")(_original_mcp_list)

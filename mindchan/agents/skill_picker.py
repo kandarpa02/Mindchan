@@ -1,7 +1,7 @@
 from pydantic import BaseModel
 
 from ..tools.tools_registry import create_tool
-from skills.base import load_skill
+from skills.base import canonical_skill_name, load_skill
 
 
 class LoadSkillInput(BaseModel):
@@ -9,9 +9,10 @@ class LoadSkillInput(BaseModel):
 
 
 async def _load_skill(args: LoadSkillInput) -> dict[str, str]:
+    name = canonical_skill_name(args.name)
     return {
-        "name": args.name,
-        "instructions": load_skill(args.name),
+        "name": name,
+        "instructions": load_skill(name),
     }
 
 

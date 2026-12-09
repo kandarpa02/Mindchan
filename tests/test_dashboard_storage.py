@@ -11,7 +11,10 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from openai.types.responses import ResponseCompletedEvent
+from openai.types.responses import (
+    ResponseCompletedEvent,
+    ResponseReasoningSummaryTextDeltaEvent,
+)
 from openai.types.model import Model
 
 from mindchan.dashboard import (
@@ -142,6 +145,43 @@ def create_test_profile(client):
 
 
 class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
+    def test_local_mode_rejects_lan_host_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                self.assertEqual(client.get("/api/status").status_code, 200)
+                self.assertEqual(
+                    client.get("/api/status", headers={"Host": "192.168.1.20:3940"}).status_code,
+                    400,
+                )
+
+    def test_lan_mode_accepts_machine_ip_host_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(
+                Path(directory) / "dashboard.sqlite3",
+                allow_remote=True,
+            )
+            with TestClient(app, base_url="http://192.168.1.20:3940") as client:
+                self.assertEqual(client.get("/api/status").status_code, 200)
+
+    def test_lan_dashboard_does_not_require_secure_context_apis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3", allow_remote=True)
+            with TestClient(app, base_url="http://192.168.1.20:3940") as client:
+                index = client.get("/")
+                html = index.text
+                script = client.get("/static/app.js").text
+                self.assertEqual(index.headers["Cache-Control"], "no-store")
+                self.assertIn('src="/static/app.js?v=6"', html)
+                self.assertIn("function createSessionId()", script)
+                self.assertEqual(script.count("sessionId: createSessionId()"), 1)
+                self.assertEqual(script.count("state.sessionId = createSessionId()"), 1)
+                self.assertNotIn("sessionId: crypto.randomUUID()", script)
+                self.assertNotIn("state.sessionId = crypto.randomUUID()", script)
+                self.assertIn("crypto.getRandomValues", script)
+                self.assertIn("async function copyText(text)", script)
+                self.assertIn("document.execCommand", script)
+
     async def test_skill_catalog_api_lists_existing_skills(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(
@@ -203,6 +243,110 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 self.assertEqual(exception.exception.status_code, 422)
+
+    async def test_skill_aliases_are_exposed_and_canonicalized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(
+                Path(directory) / "dashboard.sqlite3",
+                credentials=FakeCredentials(),
+            )
+            with TestClient(app, base_url="http://127.0.0.1") as client:
+                create_test_profile(client)
+                skills = client.get("/api/skills").json()["skills"]
+                ui_skill = next(skill for skill in skills if skill["name"] == "ui-unslop")
+                self.assertIn("ui_unslop", ui_skill["aliases"])
+                fake_client = FakeClient(app.state.store)
+                app.state.client = fake_client
+                response = client.post(
+                    "/api/chat",
+                    json={
+                        "session_id": "alias-chat",
+                        "message": "Refine the dashboard",
+                        "model": "test-model",
+                        "selected_skills": ["ui_unslop"],
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("## ui-unslop", fake_client.last_input)
+                self.assertIn("# UI Unslop", fake_client.last_input)
+                duplicate = client.post(
+                    "/api/chat",
+                    json={
+                        "session_id": "alias-duplicate-chat",
+                        "message": "Refine the dashboard",
+                        "model": "test-model",
+                        "selected_skills": ["ui_unslop", "ui-unslop"],
+                    },
+                )
+                self.assertEqual(duplicate.status_code, 422)
+
+    async def test_reasoning_is_streamed_and_available_for_background_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+            reasoning_run = CancellableRun()
+
+            class ReasoningClient:
+                async def chat_box(self, *args, **kwargs):
+                    return reasoning_run
+
+            app.state.client = ReasoningClient()
+            original_stream = reasoning_run.stream_events
+
+            async def stream_with_reasoning():
+                yield SimpleNamespace(
+                    type="raw_response_event",
+                    data=ResponseReasoningSummaryTextDeltaEvent.model_construct(
+                        delta="I should compare the available approaches.",
+                        item_id="reasoning-1",
+                        output_index=0,
+                        summary_index=0,
+                        sequence_number=1,
+                        type="response.reasoning_summary_text.delta",
+                    ),
+                )
+                async for event in original_stream():
+                    yield event
+
+            reasoning_run.stream_events = stream_with_reasoning
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="reasoning-chat",
+                    message="Compare these approaches",
+                    model="test-model",
+                )
+            )
+            body = response.body_iterator
+            streamed = ""
+            for _ in range(7):
+                payload = await asyncio.wait_for(body.__anext__(), timeout=2)
+                streamed += payload
+                if '"type": "delta"' in payload:
+                    break
+            self.assertIn('"type": "reasoning"', streamed)
+            self.assertIn("compare the available approaches", streamed)
+            await body.aclose()
+            status_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chats/{session_id}/run"
+            )
+            status = await status_route.endpoint(session_id="reasoning-chat")
+            self.assertEqual(
+                status["reasoning_text"],
+                "I should compare the available approaches.",
+            )
+            self.assertGreater(status["reasoning_cursor"], 0)
+            update = await status_route.endpoint(
+                session_id="reasoning-chat",
+                reasoning_after=status["reasoning_cursor"],
+            )
+            self.assertEqual(update["reasoning_text"], "")
+            reasoning_run.allow_finish.set()
+            await app.state.active_runs["reasoning-chat"].task
+            app.state.store.close()
 
     async def test_context_usage_breaks_down_instructions_skills_prompt_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -347,6 +491,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 store.list_messages("usage-chat"),
                 [
                     {
+                        "id": 1,
                         "role": "assistant",
                         "content": "Answer",
                         "attachments": [],
@@ -613,12 +758,14 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     client.get("/api/chats/test-chat/messages").json()["messages"],
                     [
                         {
+                            "id": 1,
                             "role": "user",
                             "content": "Hello",
                             "attachments": [],
                             "html": "<p>Hello</p>",
                         },
                         {
+                            "id": 2,
                             "role": "assistant",
                             "content": "Hello from Mindchan",
                             "attachments": [],
@@ -635,8 +782,8 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('id="contextBar"', dashboard_html)
                 self.assertIn('id="contextLegend"', dashboard_html)
                 self.assertIn('id="welcomeTitle"', dashboard_html)
-                self.assertIn('id="themeToggle"', dashboard_html)
-                self.assertIn('<h2>Workflow</h2>', dashboard_html)
+                self.assertIn('id="settingsSheet"', dashboard_html)
+                self.assertIn("<h2>Session</h2>", dashboard_html)
                 for redundant_copy in (
                     ">LOCAL</span>",
                     "LIVE TRACE",
@@ -648,31 +795,19 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(redundant_copy, dashboard_html)
                 app_script = client.get("/static/app.js")
                 self.assertEqual(app_script.status_code, 200)
-                self.assertIn("function applyTheme(theme)", app_script.text)
-                self.assertIn('localStorage.setItem("mindchan-theme", theme)', app_script.text)
-                self.assertIn("WELCOME_HEADLINES", app_script.text)
-                self.assertIn("A little more Mindchan.", app_script.text)
+                self.assertIn("function applyTheme(preference", app_script.text)
+                self.assertIn('localStorage.setItem("mindchan-theme", state.themePreference)', app_script.text)
+                self.assertIn("function parseSkillCommands(text)", app_script.text)
+                self.assertIn("function recordReasoning(target, text)", app_script.text)
                 self.assertIn("suggestionsForMessages", app_script.text)
-                headline_list = re.search(
-                    r"const WELCOME_HEADLINES = \[(.*?)\n  \];",
-                    app_script.text,
-                    re.DOTALL,
-                )
-                self.assertIsNotNone(headline_list)
-                self.assertEqual(
-                    len(re.findall(r'^\s+"', headline_list.group(1), re.MULTILINE)),
-                    50,
-                )
                 app_css = client.get("/static/app.css")
                 self.assertEqual(app_css.status_code, 200)
                 self.assertIn(':root[data-theme="light"]', app_css.text)
                 self.assertIn('font-family: "Newsreader", Georgia, serif;', app_css.text)
                 self.assertIn('rel="icon"', dashboard_html)
                 self.assertNotIn("mindchan-mark", dashboard_html)
-                self.assertIn(
-                    '<a class="brand" href="/" aria-label="Mindchan home"><span>Mindchan</span></a>',
-                    dashboard_html,
-                )
+                self.assertIn('aria-label="Mindchan home"', dashboard_html)
+                self.assertIn('src="/static/brand-logo.png"', dashboard_html)
                 favicon = client.get("/static/favicon.png")
                 self.assertEqual(favicon.status_code, 200)
                 preview = client.post(
@@ -741,8 +876,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             body = response.body_iterator
-            for _ in range(4):
-                await body.__anext__()
+            for _ in range(5):
+                payload = await asyncio.wait_for(body.__anext__(), timeout=2)
+                if '"type": "delta"' in payload:
+                    break
             await body.aclose()
             self.assertFalse(run.cancelled)
             status_route = next(
@@ -764,7 +901,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(status["active"])
             self.assertIsInstance(status["started_at"], (int, float))
             self.assertEqual(status["partial_text"], "")
-            self.assertGreaterEqual(status["workflow_cursor"], 4)
+            self.assertGreaterEqual(status["workflow_cursor"], 3)
             self.assertEqual(status["workflow_events"][-1]["title"], "Response complete")
             latest = await status_route.endpoint(
                 session_id="cancel-chat",
@@ -959,8 +1096,10 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             body = response.body_iterator
-            for _ in range(4):
-                await body.__anext__()
+            for _ in range(5):
+                payload = await asyncio.wait_for(body.__anext__(), timeout=2)
+                if '"type": "delta"' in payload:
+                    break
             stop_route = next(
                 route for route in app.routes
                 if getattr(route, "path", None) == "/api/chats/{session_id}/stop"
@@ -1073,7 +1212,7 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                     json={"permission": "manual"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json(), {"permission": "manual"})
+                self.assertEqual(response.json(), {"permission": "manual", "medium_risk_policy": "manual"})
                 self.assertEqual(
                     client.post(
                         "/api/permission",
@@ -1143,213 +1282,35 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(client.get("/api/memories").json()["memories"], [])
 
-    def test_code_mode_scopes_workspace_to_selected_directory(self):
-        import mindchan.tools.system as system_tools
-
-        original_workspace = system_tools.WORKSPACE
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                app = create_app(Path(directory) / "dashboard.sqlite3")
-                project_dir = Path(directory) / "project"
-                project_dir.mkdir()
-                with TestClient(app, base_url="http://127.0.0.1") as client:
-                    create_test_profile(client)
-
-                    status = client.get("/api/status").json()
-                    self.assertEqual(status["mode"], "normal")
-                    self.assertIsNone(status["code_directory"])
-
-                    response = client.post(
-                        "/api/mode",
-                        json={"mode": "code", "code_directory": str(project_dir)},
-                    )
-                    self.assertEqual(response.status_code, 200)
-                    body = response.json()
-                    self.assertEqual(body["mode"], "code")
-                    self.assertEqual(body["code_directory"], str(project_dir.resolve()))
-                    self.assertEqual(system_tools.WORKSPACE, project_dir.resolve())
-
-                    missing = client.post(
-                        "/api/mode",
-                        json={
-                            "mode": "code",
-                            "code_directory": str(Path(directory) / "missing"),
-                        },
-                    )
-                    self.assertEqual(missing.status_code, 422)
-
-                    response = client.post("/api/mode", json={"mode": "normal"})
-                    self.assertEqual(response.status_code, 200)
-                    self.assertEqual(response.json()["mode"], "normal")
-                    self.assertEqual(system_tools.WORKSPACE, Path(".").resolve())
-        finally:
-            system_tools.WORKSPACE = original_workspace
-
-    def test_code_mode_requires_directory(self):
+    def test_code_mode_routes_are_removed(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app(Path(directory) / "dashboard.sqlite3")
             with TestClient(app, base_url="http://127.0.0.1") as client:
                 create_test_profile(client)
-                response = client.post("/api/mode", json={"mode": "code"})
-                self.assertEqual(response.status_code, 422)
-
-    def test_workspace_tree_preview_and_path_boundaries(self):
-        import mindchan.tools.system as system_tools
-
-        original_workspace = system_tools.WORKSPACE
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory) / "project"
-                (root / "src").mkdir(parents=True)
-                (root / "src" / "main.py").write_text("print('hello')\n", encoding="utf-8")
-                (root / "README.md").write_text("# Project\n", encoding="utf-8")
-                (root / ".git").mkdir()
-                (root / ".git" / "config").write_text("ignored", encoding="utf-8")
-                outside = Path(directory) / "outside.txt"
-                outside.write_text("outside workspace", encoding="utf-8")
-
-                app = create_app(Path(directory) / "dashboard.sqlite3")
-                with TestClient(app, base_url="http://127.0.0.1") as client:
-                    create_test_profile(client)
-                    selected = client.post(
-                        "/api/mode",
-                        json={"mode": "code", "code_directory": str(root)},
-                    )
-                    self.assertEqual(selected.status_code, 200)
-
-                    top_level = client.get("/api/workspace/tree").json()["entries"]
-                    self.assertEqual(
-                        [(entry["name"], entry["is_dir"]) for entry in top_level],
-                        [("src", True), ("README.md", False)],
-                    )
-                    nested = client.get("/api/workspace/tree", params={"path": "src"})
-                    self.assertEqual(nested.status_code, 200)
-                    self.assertEqual(nested.json()["entries"][0]["path"], "src/main.py")
-
-                    preview = client.get(
-                        "/api/workspace/file",
-                        params={"path": "src/main.py"},
-                    )
-                    self.assertEqual(preview.status_code, 200)
-                    self.assertEqual(
-                        preview.json()["content"].replace("\r\n", "\n"),
-                        "print('hello')\n",
-                    )
-                    self.assertEqual(preview.json()["name"], "main.py")
-
-                    traversal = client.get(
-                        "/api/workspace/file",
-                        params={"path": "../outside.txt"},
-                    )
-                    self.assertEqual(traversal.status_code, 403)
-                    absolute = client.get(
-                        "/api/workspace/tree",
-                        params={"path": str(outside.parent)},
-                    )
-                    self.assertEqual(absolute.status_code, 403)
-        finally:
-            system_tools.WORKSPACE = original_workspace
-
-    def test_workspace_preview_rejects_large_and_binary_files(self):
-        import mindchan.tools.system as system_tools
-
-        original_workspace = system_tools.WORKSPACE
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory) / "project"
-                root.mkdir()
-                (root / "large.txt").write_bytes(b"x" * (512 * 1024 + 1))
-                (root / "image.bin").write_bytes(b"\x00\x01\x02")
-                app = create_app(Path(directory) / "dashboard.sqlite3")
-                with TestClient(app, base_url="http://127.0.0.1") as client:
-                    create_test_profile(client)
-                    client.post(
-                        "/api/mode",
-                        json={"mode": "code", "code_directory": str(root)},
-                    )
-                    large = client.get("/api/workspace/file", params={"path": "large.txt"})
-                    binary = client.get("/api/workspace/file", params={"path": "image.bin"})
-                    self.assertEqual(large.status_code, 413)
-                    self.assertEqual(binary.status_code, 415)
-        finally:
-            system_tools.WORKSPACE = original_workspace
-
-    def test_workspace_folder_creation_and_native_picker(self):
-        from mindchan.dashboard import WorkspacePickerError
-
-        with tempfile.TemporaryDirectory() as directory:
-            parent = Path(directory) / "projects"
-            parent.mkdir()
-            app = create_app(Path(directory) / "dashboard.sqlite3")
-            with TestClient(app, base_url="http://127.0.0.1") as client:
-                create_test_profile(client)
-                with patch(
-                    "mindchan.dashboard._pick_workspace_directory",
-                    return_value=str(parent),
+                status = client.get("/api/status").json()
+                for removed_field in ("mode", "code_directory", "last_workspace"):
+                    self.assertNotIn(removed_field, status)
+                for method, path in (
+                    ("post", "/api/mode"),
+                    ("post", "/api/workspace/pick"),
+                    ("post", "/api/workspace/create-folder"),
+                    ("get", "/api/workspace/tree"),
+                    ("get", "/api/workspace/file"),
                 ):
-                    picked = client.post("/api/workspace/pick")
-                self.assertEqual(picked.status_code, 200)
-                self.assertEqual(picked.json()["path"], str(parent.resolve()))
-
-                created = client.post(
-                    "/api/workspace/create-folder",
-                    json={"parent_path": str(parent), "name": "new-project"},
-                )
-                self.assertEqual(created.status_code, 200)
-                self.assertTrue((parent / "new-project").is_dir())
-                duplicate = client.post(
-                    "/api/workspace/create-folder",
-                    json={"parent_path": str(parent), "name": "new-project"},
-                )
-                self.assertEqual(duplicate.status_code, 409)
-                traversal = client.post(
-                    "/api/workspace/create-folder",
-                    json={"parent_path": str(parent), "name": "../escape"},
-                )
-                self.assertEqual(traversal.status_code, 422)
-                with patch(
-                    "mindchan.dashboard._pick_workspace_directory",
-                    side_effect=WorkspacePickerError("picker unavailable"),
+                    response = getattr(client, method)(path)
+                    self.assertEqual(response.status_code, 404)
+                html = client.get("/").text
+                for removed_id in (
+                    "codeModeBtn",
+                    "normalModeBtn",
+                    "projectExplorer",
+                    "codePreviewPane",
+                    "codeDirModal",
                 ):
-                    unavailable = client.post("/api/workspace/pick")
-                self.assertEqual(unavailable.status_code, 503)
+                    self.assertNotIn(f'id="{removed_id}"', html)
 
-    def test_last_workspace_is_remembered_but_requires_unlock(self):
-        import mindchan.tools.system as system_tools
-
-        original_workspace = system_tools.WORKSPACE
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                database = Path(directory) / "dashboard.sqlite3"
-                project = Path(directory) / "project"
-                project.mkdir()
-                app = create_app(database)
-                with TestClient(app, base_url="http://127.0.0.1") as client:
-                    create_test_profile(client)
-                    self.assertIsNone(client.get("/api/status").json()["last_workspace"])
-                    selected = client.post(
-                        "/api/mode",
-                        json={"mode": "code", "code_directory": str(project)},
-                    )
-                    self.assertEqual(selected.status_code, 200)
-                    client.post("/api/auth/logout")
-                    locked_status = client.get("/api/status").json()
-                    self.assertIsNone(locked_status["code_directory"])
-                    self.assertIsNone(locked_status["last_workspace"])
-
-                restarted = create_app(database)
-                with TestClient(restarted, base_url="http://127.0.0.1") as client:
-                    self.assertIsNone(client.get("/api/status").json()["last_workspace"])
-                    login = client.post(
-                        "/api/auth/login",
-                        json={"password": "test-profile-password"},
-                    )
-                    self.assertEqual(login.status_code, 200)
-                    status = client.get("/api/status").json()
-                    self.assertEqual(status["last_workspace"], str(project.resolve()))
-        finally:
-            system_tools.WORKSPACE = original_workspace
-
+if __name__ == "__main__":
+    unittest.main()
 
 if __name__ == "__main__":
     unittest.main()

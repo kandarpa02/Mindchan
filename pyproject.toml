@@ -1,9 +1,22 @@
-
 [project]
 name = "mindchan"
 version = "0.1.0"
 description = "Orchestrated Runtime for Behavioral Intelligence and Tasks"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "Kandarpa Sarkar" }]
+keywords = ["agents", "llm", "openai-agents", "tools", "assistant"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
 
 dependencies = [
     "openai-agents>=0.24.0",
@@ -13,27 +26,29 @@ dependencies = [
     "pydantic>=2.14.3",
     "pydantic-settings>=2.16.3",
     "httpx>=0.28.0",
-    "sqlalchemy[asyncio]>=2.1.8",
-    "aiosqlite>=0.21.0",
-    "asyncpg>=0.30.0",
-    "alembic>=1.17.0",
-    "python-dotenv>=1.1.0",
     "typer>=0.20.0",
-    "rich>=14.0.0",
     "keyring>=25.0.0",
     "Markdown>=3.7",
     "bleach>=6.2.0",
-    "playwright==1.65.1",
-    "bs4",
-    "ddgs==9.16.1"
-
+    "beautifulsoup4>=4.12.0",
+    "ddgs==9.16.1",
+    "PyYAML>=6.0",
 ]
+
+[project.optional-dependencies]
+browser = ["playwright==1.65.1"]
+all = ["playwright==1.65.1"]
+
+[project.urls]
+Homepage = "https://github.com/kandarpa02/Mindchan"
+Repository = "https://github.com/kandarpa02/Mindchan"
+Issues = "https://github.com/kandarpa02/Mindchan/issues"
 
 [project.scripts]
 mindchan = "mindchan.cli:app"
 
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
@@ -42,5 +57,13 @@ include = ["mindchan*", "skills*"]
 exclude = ["workspace*"]
 
 [tool.setuptools.package-data]
-mindchan = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js", "dashboard/*.svg", "dashboard/*.png", "prompts/*.md"]
+mindchan = [
+    "py.typed",
+    "dashboard/*.html",
+    "dashboard/*.css",
+    "dashboard/*.js",
+    "dashboard/*.svg",
+    "dashboard/*.png",
+    "prompts/*.md",
+]
 skills = ["**/*.md"]

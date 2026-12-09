@@ -81,6 +81,75 @@ class CliTests(unittest.TestCase):
         self.assertIn("mcp", result.output)
         self.assertIn("mcp-list", result.output)
 
+    def test_dashboard_defaults_to_localhost(self):
+        with (
+            patch("mindchan.cli.create_app") as create,
+            patch("mindchan.cli.uvicorn.Server") as server_class,
+        ):
+            result = self.runner.invoke(app, ["dashboard", "--no-open"])
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        create.assert_called_once_with(allow_remote=False)
+        config = server_class.call_args.args[0]
+        self.assertEqual(config.host, "127.0.0.1")
+        self.assertEqual(config.port, 3940)
+        server_class.return_value.run.assert_called_once_with()
+
+    def test_dashboard_host_option_enables_lan_binding(self):
+        with (
+            patch("mindchan.cli.create_app") as create,
+            patch("mindchan.cli.uvicorn.Server") as server_class,
+        ):
+            result = self.runner.invoke(
+                app,
+                ["dashboard", "--host", "0.0.0.0", "--port", "3940", "--no-open"],
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        create.assert_called_once_with(allow_remote=True)
+        config = server_class.call_args.args[0]
+        self.assertEqual(config.host, "0.0.0.0")
+        self.assertEqual(config.port, 3940)
+        self.assertIn("http://127.0.0.1:3940", result.output)
+        self.assertIn("LAN mode", result.output)
+
+    def test_mcp_add_supports_claude_style_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory) / "installed"
+            with patch.dict("os.environ", {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)}):
+                result = self.runner.invoke(app, [
+                    "mcp", "add", "sculta", "--",
+                    "npx", "-y", "-p", "sculta-3d", "sculta-mcp",
+                ])
+            self.assertEqual(result.exit_code, 0, result.output)
+            saved = json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["mcpServers"]["sculta"], {
+                "command": "npx",
+                "args": ["-y", "-p", "sculta-3d", "sculta-mcp"],
+                "env": {},
+                "enabled": True,
+                "timeout": 30.0,
+            })
+
+    def test_mcp_add_rejects_duplicate_and_requires_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory) / "installed"
+            with patch.dict("os.environ", {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)}):
+                first = self.runner.invoke(app, ["mcp", "add", "sculta", "--", "npx", "-y"])
+                duplicate = self.runner.invoke(app, ["mcp", "add", "sculta", "--", "node"])
+                missing = self.runner.invoke(app, ["mcp", "add", "empty"])
+                replaced = self.runner.invoke(app, [
+                    "mcp", "add", "sculta", "--overwrite", "--", "node", "-y",
+                ])
+            self.assertEqual(first.exit_code, 0, first.output)
+            self.assertNotEqual(duplicate.exit_code, 0)
+            self.assertIn("already configured", duplicate.output)
+            self.assertNotEqual(missing.exit_code, 0)
+            self.assertIn("Provide the executable", missing.output)
+            self.assertEqual(replaced.exit_code, 0, replaced.output)
+            saved = json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["mcpServers"]["sculta"]["command"], "node")
+
     def test_mcp_imports_one_config_using_its_filename_as_default_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -102,6 +171,26 @@ class CliTests(unittest.TestCase):
             self.assertEqual(
                 [config.name for config in MCPManager(config_dir).load_configs()],
                 ["filesystem"],
+            )
+
+    def test_mcp_imports_claude_style_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "claude.json"
+            source.write_text(json.dumps({
+                "mcpServers": {"sculta": {
+                    "command": "npx",
+                    "args": ["-y", "-p", "sculta-3d", "sculta-mcp"],
+                }}
+            }), encoding="utf-8")
+            config_dir = root / "installed"
+            with patch.dict("os.environ", {"MINDCHAN_MCP_CONFIG_DIR": str(config_dir)}):
+                result = self.runner.invoke(app, ["mcp", str(source)])
+            self.assertEqual(result.exit_code, 0, result.output)
+            saved = json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["mcpServers"]["sculta"]["args"],
+                ["-y", "-p", "sculta-3d", "sculta-mcp"],
             )
 
     def test_mcp_list_imports_multiple_configs_from_servers_object(self):

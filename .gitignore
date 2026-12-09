@@ -221,3 +221,5 @@ __marimo__/
 
 python_tasks/
 browser_screenshots/
+.playwright-mcp/
+.agents/

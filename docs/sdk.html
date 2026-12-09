@@ -169,7 +169,7 @@ asyncio.run(main())</code></pre>
 
       <p>Instance attributes mirror the arguments, so you can adjust defaults between runs:</p>
       <pre><code class="language-python">client.instructions = "You are a terse research assistant."
-client.disabled_tools = {"execute_command"}
+client.disabled_tools = {"shell"}
 client.max_turns = 12</code></pre>
 
       <h3>Methods</h3>
@@ -369,7 +369,7 @@ lookup_tool = create_tool(
     api_key="sk-...",
     extra_tools=[lookup_tool],
     enabled_tools={"web", "read_file"},   # filters built-ins only
-    disabled_tools={"execute_command"},
+    disabled_tools={"shell"},
 )</code></pre>
       <div class="callout warn">
         <span class="callout-icon">⚠️</span>
@@ -470,30 +470,39 @@ client.extra_tools.append(save_lead_tool)</code></pre>
       <h2 id="mcp">MCP servers</h2>
       <p>
         MCP servers are stdio subprocesses declared as JSON. The dashboard CLI
-        installs configs into <code>~/.mindchan/mcp_servers</code> (or
+        installs configs into <code>~/.mindchan/mcp.json</code> (or a directory containing it via
         <code>MINDCHAN_MCP_CONFIG_DIR</code>).
       </p>
       <pre><code class="language-json">{
-  "name": "filesystem",
-  "command": "npx",
-  "args": [
-    "-y",
-    "@modelcontextprotocol/server-filesystem",
-    "./workspace"
-  ],
-  "env": {
-    "GITHUB_TOKEN": "${GITHUB_TOKEN}"
-  },
-  "enabled": true,
-  "timeout": 30
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "./workspace"
+      ],
+      "env": {
+        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+      }
+    }
+  }
 }</code></pre>
-      <pre><code class="language-bash">mindchan mcp .\filesystem.json
-mindchan mcp-list .\servers.json   # array or {"servers": [...]}</code></pre>
+      <pre><code class="language-bash">mindchan mcp add sculta -- npx -y -p sculta-3d sculta-mcp
+mindchan mcp .\filesystem.json
+mindchan mcp list .\servers.json   # mcpServers, array, or {"servers": [...]}</code></pre>
 
+      <p>
+        Restart the dashboard after CLI imports. Conversational setup uses the
+        native <code>shell</code> and <code>manage_mcp</code> to install
+        packages, save configuration, and connect immediately; new tools appear
+        in the next model turn. A single <code>mcpServers</code> JSON entry is
+        accepted as well as the format above.
+      </p>
       <p>In the SDK, start the manager before the first run:</p>
       <pre><code class="language-python">from mindchan.mcp import MCPManager
 
-manager = MCPManager()               # reads ~/.mindchan/mcp_servers
+manager = MCPManager()               # reads ~/.mindchan/mcp.json
 await manager.start_all()            # connect and collect tools
 
 client = MindchanClient(
@@ -527,7 +536,7 @@ async def main():
             "You are a B2B lead researcher. Use web search, verify claims, and "
             "return a compact table with company, website, contact, and score."
         ),
-        disabled_tools={"execute_command", "delete_file", "delete_directory"},
+        disabled_tools={"shell", "delete_file", "delete_directory"},
         max_turns=12,
     ) as client:
         report = await client.chat(
@@ -601,7 +610,7 @@ await client.chat("gpt-4o-mini", "Review this budget.", session_id="reviewer")</
         <div>
           <strong>Not an OS sandbox</strong>
           <p>
-            <code>execute_command</code>, Python tasks, and MCP servers run with
+            <code>shell</code>, Python tasks, and MCP servers run with
             the host user's permissions. File tools constrain paths, but they do
             not isolate the process. Run untrusted workloads separately.
           </p>

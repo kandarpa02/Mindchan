@@ -11,7 +11,7 @@ allowed-tools:
   - create_directory
   - delete_file
   - delete_directory
-  - execute_command
+  - shell
   - run_python_task
 
 metadata:

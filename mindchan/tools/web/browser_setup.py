@@ -25,7 +25,6 @@ async def ensure_chromium(playwright: Playwright) -> None:
 
         process = await asyncio.create_subprocess_exec(
             sys.executable,
-            "python",
             "-m",
             "playwright",
             "install",

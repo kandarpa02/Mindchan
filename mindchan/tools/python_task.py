@@ -33,7 +33,9 @@ def _python_in_venv(venv_path: Path) -> Path:
     return venv_path / "bin" / "python"
 
 
-def _task_environment(temp_dir: str, venv_path: Path) -> dict[str, str]:
+def _task_environment(
+    temp_dir: str, venv_path: Path, workspace: Path | None = None,
+) -> dict[str, str]:
     environment = {
         key: os.environ[key]
         for key in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
@@ -49,6 +51,10 @@ def _task_environment(temp_dir: str, venv_path: Path) -> dict[str, str]:
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PIP_CONFIG_FILE"] = os.devnull
     environment["PIP_CACHE_DIR"] = str(Path(temp_dir) / "pip-cache")
+    from ..workspace.paths import database_root
+    environment["MINDCHAN_PROTECTED_DB_ROOT"] = str(database_root(workspace or system_tools.WORKSPACE))
+    guard_path = str(Path(__file__).resolve().parent.parent / "workspace" / "guards")
+    environment["PYTHONPATH"] = guard_path + os.pathsep + os.environ.get("PYTHONPATH", "")
 
     if os.name == "nt":
         environment["USERPROFILE"] = temp_dir

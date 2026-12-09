@@ -13,6 +13,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 from agents import FunctionTool
 
+from ..workspace.paths import assert_not_protected, database_root, validate_command_paths
+
 
 # ============================================================
 # CONFIGURATION
@@ -23,16 +25,6 @@ WORKSPACE = Path(
 ).expanduser().resolve()
 
 WORKSPACE.mkdir(parents=True, exist_ok=True)
-
-
-def set_workspace(path: str | Path) -> Path:
-    """Switch the active workspace at runtime (used by the dashboard code mode)."""
-    global WORKSPACE
-    resolved = Path(path).expanduser().resolve()
-    resolved.mkdir(parents=True, exist_ok=True)
-    WORKSPACE = resolved
-    os.environ["MINDCHAN_WORKSPACE"] = str(resolved)
-    return WORKSPACE
 
 
 READ_ONLY_ROOTS = tuple(
@@ -131,11 +123,6 @@ ALLOWED_COMMANDS = {
     "docker",
     "docker-compose",
 
-    # Database clients
-    "sqlite3",
-    "psql",
-    "redis-cli",
-
     # Documentation
     "mkdocs",
     "sphinx-build",
@@ -200,6 +187,7 @@ def resolve_path(path: str, operation: Literal["read", "write"]) -> Path:
         candidate = WORKSPACE / candidate
 
     resolved = candidate.resolve()
+    assert_not_protected(resolved, database_root(WORKSPACE))
 
     if operation == "read":
         allowed_roots = readable_roots()
@@ -238,7 +226,8 @@ def relative_display_path(path: Path) -> str:
 
 
 def should_skip_path(path: Path) -> bool:
-    return any(part.lower() in SKIP_DIRECTORY_NAMES for part in path.parts)
+    from ..workspace.paths import is_protected_path
+    return is_protected_path(path) or any(part.lower() in SKIP_DIRECTORY_NAMES for part in path.parts)
 
 
 # ============================================================
@@ -518,6 +507,7 @@ async def patch_file(args: PatchFileArgs) -> str:
 # ============================================================
 
 def validate_command(command: list[str]) -> None:
+    validate_command_paths(command, WORKSPACE)
     if not command:
         raise ValueError("Command cannot be empty.")
 
@@ -563,10 +553,15 @@ async def execute_command(args: ExecuteCommandArgs) -> str:
     # and many other allowed programs can access or modify paths outside
     # WORKSPACE. Use OS-level sandboxing / a restricted helper process
     # before treating external system paths as technically read-only.
+    environment = os.environ.copy()
+    environment["MINDCHAN_PROTECTED_DB_ROOT"] = str(database_root(WORKSPACE))
+    guard_path = str(Path(__file__).resolve().parent.parent / "workspace" / "guards")
+    environment["PYTHONPATH"] = guard_path + os.pathsep + environment.get("PYTHONPATH", "")
     try:
         process = await asyncio.create_subprocess_exec(
             *args.command,
             cwd=WORKSPACE,
+            env=environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -641,9 +636,14 @@ class ProcessManager:
         validate_command(command)
 
         # Same security caveat as execute_command: cwd is not a sandbox.
+        environment = os.environ.copy()
+        environment["MINDCHAN_PROTECTED_DB_ROOT"] = str(database_root(WORKSPACE))
+        guard_path = str(Path(__file__).resolve().parent.parent / "workspace" / "guards")
+        environment["PYTHONPATH"] = guard_path + os.pathsep + environment.get("PYTHONPATH", "")
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=WORKSPACE,
+            env=environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )

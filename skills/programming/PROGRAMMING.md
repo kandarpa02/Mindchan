@@ -1,6 +1,6 @@
 ---
 name: programming_skill
-description: "Use for every software engineering task in Code mode: understanding, modifying, debugging, testing, and verifying code. Load before any file edit, test run, or build. Covers workflow, file operations, testing gates, debugging, dependencies, git safety, and completion reporting."
+description: "Use for software engineering tasks in the configured workspace: understanding, modifying, debugging, testing, and verifying code. Load before any file edit, test run, or build. Covers workflow, file operations, testing gates, debugging, dependencies, git safety, and completion reporting."
 ---
 
 # Programming Skill

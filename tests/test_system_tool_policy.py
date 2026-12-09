@@ -44,26 +44,20 @@ class SystemToolPolicyTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     validate_command(command)
 
-    async def test_execute_command_failure_recommends_system_tool(self):
+    async def test_shell_reports_invalid_working_directory(self):
         tool = next(
             tool for tool in get_system_tools()
-            if tool.name == "execute_command"
+            if tool.name == "shell"
         )
 
         async def approve(*_args):
             return True
 
         with use_tool_approval_handler(approve):
-            with self.assertLogs(
-                "mindchan.tools.tools_registry",
-                level="ERROR",
-            ):
-                result = await tool.on_invoke_tool(
-                    None,
-                    '{"command":["mkdir","-p","kanban-app"],"timeout":30}',
-                )
+            result = await tool.on_invoke_tool(
+                None,
+                '{"command":"Get-Location","workdir":"does-not-exist"}',
+            )
 
         failure = json.loads(result)
-        self.assertIn("cannot be used to change workspace files", failure)
-        self.assertIn("create_directory", failure)
-        self.assertIn("Do not retry the same operation", failure)
+        self.assertIn("invalid working directory", failure)
