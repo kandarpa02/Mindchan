@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from skills.base import format_skill_catalog
+from ..skills import format_skill_catalog
 
 INSTRUCTIONS_DIR = Path(__file__).resolve().parent
 MEMORY_INSTRUCTIONS = (
@@ -38,7 +38,11 @@ def load_agent_instructions(
     sections.append(
         "# Available Skills\n\n"
         "Load a skill only when its description is relevant to the user's task. "
-        "The full instructions are available through the `load_skill` tool.\n\n"
+        "Use `load_skill` with the skill name to read SKILL.md, or with "
+        "`file_path` to read a companion resource such as `references/guide.md`. "
+        "Use `skill_manage` to author or revise a personal skill from research, "
+        "documentation, or a workflow the user wants repeated. Use `manage_skills` "
+        "only to install or remove published skills.\n\n"
         + format_skill_catalog()
     )
 

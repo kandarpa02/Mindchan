@@ -1,6 +1,6 @@
-import re
+"""Built-in skill registry; personal skills are discovered by mindchan.skills."""
+
 from pathlib import Path
-import yaml
 
 SKILLS_DIR = Path(__file__).resolve().parent
 
@@ -23,87 +23,58 @@ SKILL_ALIASES = {
     "ui_unslop": "ui-unslop",
 }
 
+import re
+import yaml
+
 _FRONTMATTER_PATTERN = re.compile(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", re.DOTALL)
 
 
 def normalize_skill_name(name: str) -> str:
-    """Return a forgiving key for matching skill names typed in the composer."""
     return re.sub(r"[\s_]+", "-", name.strip().lower())
 
 
-def canonical_skill_name(name: str) -> str:
-    normalized_name = normalize_skill_name(name)
-    canonical_name = normalized_name
-    if canonical_name not in SKILL_DICT:
-        canonical_name = SKILL_ALIASES.get(canonical_name, canonical_name)
-    if canonical_name not in SKILL_DICT:
-        underscored_name = canonical_name.replace("-", "_")
-        matching_names = [
-            skill_name for skill_name in SKILL_DICT
-            if skill_name.replace("-", "_") == underscored_name
-        ]
-        if len(matching_names) == 1:
-            canonical_name = matching_names[0]
-    if canonical_name not in SKILL_DICT:
-        raise ValueError(f"Unknown skill: {name}")
-    return canonical_name
-
-
 def _read_skill_metadata(name: str) -> tuple[str, str]:
-    normalized_name = canonical_skill_name(name)
-    path = SKILL_DICT[normalized_name]
-
+    path = SKILL_DICT[name]
     if not path.is_file():
         raise FileNotFoundError(f"Skill documentation not found: {path}")
-
     content = path.read_text(encoding="utf-8")
     match = _FRONTMATTER_PATTERN.match(content)
-
     if match is None:
         raise ValueError(f"Skill metadata is missing: {path}")
-
     try:
         metadata = yaml.safe_load(match.group(1)) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid YAML metadata in {path}: {exc}") from exc
-
     skill_name = metadata.get("name")
     description = metadata.get("description")
-
     if not isinstance(skill_name, str) or not skill_name.strip():
         raise ValueError(f"Skill name is missing: {path}")
-
     if not isinstance(description, str) or not description.strip():
         raise ValueError(f"Skill description is missing: {path}")
-
-    if skill_name != normalized_name:
-        raise ValueError(
-            f"Skill name mismatch for {path}: "
-            f"expected {normalized_name}, found {skill_name}"
-        )
-
+    if skill_name != name:
+        raise ValueError(f"Skill name mismatch for {path}: expected {name}, found {skill_name}")
     return description.strip(), content
 
 
+def canonical_skill_name(name: str) -> str:
+    from mindchan.skills import canonical_skill_name as discover
+
+    return discover(name)
+
+
 def list_skills() -> list[dict]:
-    skills = []
-    for name in SKILL_DICT:
-        description, _ = _read_skill_metadata(name)
-        aliases = sorted(
-            alias for alias, canonical_name in SKILL_ALIASES.items()
-            if canonical_name == name
-        )
-        skills.append({"name": name, "description": description, "aliases": aliases})
-    return skills
+    from mindchan.skills import list_skills as discover
+
+    return discover()
 
 
 def format_skill_catalog() -> str:
-    return "\n".join(
-        f"- {skill['name']}: {skill['description']}"
-        for skill in list_skills()
-    )
+    from mindchan.skills import format_skill_catalog as discover
+
+    return discover()
 
 
 def load_skill(name: str) -> str:
-    _, content = _read_skill_metadata(name)
-    return content
+    from mindchan.skills import load_skill as discover
+
+    return discover(name)

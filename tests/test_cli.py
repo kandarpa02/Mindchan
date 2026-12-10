@@ -80,6 +80,26 @@ class CliTests(unittest.TestCase):
         self.assertIn("dashboard", result.output)
         self.assertIn("mcp", result.output)
         self.assertIn("mcp-list", result.output)
+        self.assertIn("skills", result.output)
+
+    def test_skills_cli_install_list_and_remove(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            source.joinpath("SKILL.md").write_text(
+                "---\nname: cli-check\ndescription: Verify CLI installation.\n---\n\nRun checks.\n",
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {"MINDCHAN_SKILLS_DIR": str(root / "installed")}):
+                installed = self.runner.invoke(app, ["skills", "add", str(source)])
+                self.assertEqual(installed.exit_code, 0, installed.output)
+                self.assertTrue((root / "installed" / "cli-check" / "SKILL.md").is_file())
+                listed = self.runner.invoke(app, ["skills", "list"])
+                self.assertIn("cli-check", listed.output)
+                removed = self.runner.invoke(app, ["skills", "remove", "cli-check"])
+                self.assertEqual(removed.exit_code, 0, removed.output)
+                self.assertFalse((root / "installed" / "cli-check").exists())
 
     def test_dashboard_defaults_to_localhost(self):
         with (

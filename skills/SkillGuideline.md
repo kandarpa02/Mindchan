@@ -8,30 +8,27 @@ description: "TEMPLATE — do not load. Copy this file, rename, fill in the plac
 HOW TO USE THIS TEMPLATE  (delete this whole block before saving)
 ======================================================================
 
-1. Copy this file to:  <SKILLS_DIR>/<skill_name>/<SKILL_NAME>.md
-   - folder name = lowercase snake_case (e.g. lead_generation)
-   - file name   = UPPER_SNAKE.md  (e.g. LEAD_GENERATION.md)
+1. Copy this file to: ~/.mindchan/skills/<skill-name>/SKILL.md
+   - folder name = lowercase hyphenated name (e.g. lead-generation)
+   - file name   = SKILL.md
+   Personal skills are discovered automatically; no registry edit is needed.
 
-2. Register it in SKILL_DICT:
-       "lead_generation": SKILLS_DIR / "lead_generation" / "LEAD_GENERATION.md",
+2. Fill in the frontmatter:
+   - `name` MUST equal the folder name exactly.
+   - `description` should explain what the skill does and when to use it.
+     Quote it if it contains a colon. Keep it concise: this text ships in
+     the catalog every turn.
 
-3. Fill in the frontmatter:
-   - `name` MUST equal the dict key exactly. Loader raises if not.
-   - `description` MUST be a single line. The parser does
-     `line.partition(":")` and ignores YAML block scalars (`>`, `|`).
-     Quote it if it contains a colon. Keep it 60-150 tokens — this
-     line ships in the catalog every turn.
-
-4. Replace every {{PLACEHOLDER}} below. Delete any section that
+3. Replace every {{PLACEHOLDER}} below. Delete any section that
    doesn't apply to your skill. Don't keep sections empty.
 
-5. Delete all HTML comments before saving — they're author guidance,
+4. Delete all HTML comments before saving — they're author guidance,
    not agent guidance.
 
-6. Target size: under 24 KB (Antigravity's per-file cap, also a sane
+5. Target size: under 24 KB (Antigravity's per-file cap, also a sane
    upper bound). Most skills should be 2-8 KB.
 
-7. Sanity check: every rule should be something the agent would get
+6. Sanity check: every rule should be something the agent would get
    wrong without it. Vague platitudes ("be careful", "be thorough")
    dilute the rules that matter.
 ======================================================================

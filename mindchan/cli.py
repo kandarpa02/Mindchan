@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 import time
@@ -12,6 +13,7 @@ from .dashboard import DATABASE_PATH, create_app
 from .agents.storage import SQLiteStore
 from .mcp import MCPManager, MCPServerConfig
 from .mcp.config import configs_from_payload, read_configs, write_configs
+from .skills import SkillManager, build_learn_prompt
 
 class _MCPGroup(typer.core.TyperGroup):
     def parse_args(self, ctx, args):
@@ -23,6 +25,8 @@ class _MCPGroup(typer.core.TyperGroup):
 app = typer.Typer(no_args_is_help=True, help="Mindchan assistant commands.")
 mcp_app = typer.Typer(no_args_is_help=True, help="Install and manage MCP servers.", cls=_MCPGroup)
 app.add_typer(mcp_app, name="mcp")
+skills_app = typer.Typer(no_args_is_help=True, help="Install and manage personal skills.")
+app.add_typer(skills_app, name="skills")
 
 
 def _handle_expected_windows_disconnect(loop, context: dict) -> None:
@@ -132,7 +136,95 @@ def dashboard(
     server.run()
 
 
+@skills_app.command("list")
+def skills_list() -> None:
+    """List bundled and personal skills."""
+    for skill in SkillManager().list():
+        typer.echo(f"{skill['name']} ({skill['source']}): {skill['description']}")
+
+
+@skills_app.command("add")
+def skills_add(
+    source: str = typer.Argument(
+        ...,
+        help=(
+            "Local skill directory, HTTPS SKILL.md/archive URL, GitHub "
+            "repository or /tree/ URL, or Git repository URL."
+        ),
+    ),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing personal skill."),
+) -> None:
+    """Install a personal skill from any supported source."""
+    try:
+        result = asyncio.run(SkillManager().install(source, overwrite=overwrite))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"Could not install skill: {exc}") from exc
+    typer.echo(f"Installed skill '{result['name']}' to {result['path']}.")
+    typer.echo(f"Acquired with the {result['strategy']} strategy.")
+    typer.echo("It is available through load_skill in the next model turn.")
+
+
+@skills_app.command("inspect")
+def skills_inspect(reference: str = typer.Argument(..., help="Source reference to inspect.")) -> None:
+    """Show which acquisition strategies recognize a source reference."""
+    report = SkillManager().inspect(reference)
+    for strategy in report["strategies"]:
+        marker = "yes" if strategy["supports"] else "no"
+        typer.echo(f"{strategy['strategy']}: {marker}")
+
+
+@app.command()
+def learn(
+    request: str = typer.Argument(..., help="What Mindchan should learn, e.g. a URL or workflow."),
+    source: list[str] = typer.Option(
+        [],
+        "--source",
+        "-s",
+        help="Additional source to consult; repeat for multiple sources.",
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override the configured model."),
+    session_id: str = typer.Option("learn", "--session", help="Session id for the learning turn."),
+) -> None:
+    """Run the learning workflow as a normal agent turn."""
+    from .agents.workflow import MindchanClient
+    from .config.settings import load_settings
+
+    settings = load_settings()
+    prompt = build_learn_prompt(request, source)
+
+    async def run() -> str:
+        async with MindchanClient(
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+        ) as client:
+            return await client.chat(
+                model or settings.model,
+                prompt,
+                session_id=session_id,
+            )
+
+    try:
+        answer = asyncio.run(run())
+    except Exception as exc:  # noqa: BLE001 - surface the failure to the CLI user
+        typer.echo(f"Learning failed: {type(exc).__name__}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(answer)
+
+
+@skills_app.command("remove")
+def skills_remove(name: str = typer.Argument(..., help="Personal skill name.")) -> None:
+    """Remove one personal skill; bundled skills are preserved."""
+    try:
+        removed = asyncio.run(SkillManager().remove(name))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if not removed:
+        raise typer.BadParameter(f"Personal skill {name!r} is not installed.")
+    typer.echo(f"Removed personal skill '{name}'.")
+
+
 def _read_mcp_configs(config_path: Path, multiple: bool) -> list[MCPServerConfig]:
+
     try:
         payload = json.loads(config_path.read_text(encoding="utf-8"))
         if isinstance(payload, list):

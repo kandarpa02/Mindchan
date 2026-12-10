@@ -44,7 +44,7 @@ from .agents.workflow import MindchanClient
 from .mcp import MCPManager
 from .tools.approval import use_medium_risk_policy, use_tool_approval_handler, use_tool_permission_mode
 from .tools.system import resolve_path
-from skills.base import canonical_skill_name, list_skills, load_skill
+from .skills import canonical_skill_name, list_skills, load_skill
 
 logger = logging.getLogger(__name__)
 KEYRING_SERVICE = "mindchan-dashboard"

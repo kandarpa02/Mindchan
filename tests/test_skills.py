@@ -57,7 +57,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("- web-search:", instructions)
         self.assertIn("load_skill", instructions)
         self.assertIn("run_python_task", instructions)
-        normalized_instructions = " ".join(instructions.split())
+        normalized_instructions = " ".join(instructions.replace("—", " ").split())
         self.assertIn("python_tasks/download.jpg", normalized_instructions)
         self.assertIn("do not make duplicate filesystem or shell checks", normalized_instructions)
         self.assertIn(
@@ -69,7 +69,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
             normalized_instructions,
         )
         self.assertIn(
-            "inspect the error detail. If the error is about invalid JSON, a schema validation mismatch, or a known remote error, fix the inputs or code as indicated and retry do not repeat the identical call",
+            "inspect the error detail. If it is about invalid JSON, a schema validation mismatch, or a known remote error, fix the inputs or code as indicated and retry do not repeat the identical call",
             normalized_instructions,
         )
         self.assertIn(
@@ -80,7 +80,7 @@ class SkillLoadingTests(unittest.IsolatedAsyncioTestCase):
             "do not load a skill for every request",
             normalized_instructions,
         )
-        self.assertIn("mindchan mcp add sculta -- npx -y -p sculta-3d sculta-mcp", instructions)
+        self.assertIn("mindchan mcp add example_package -- npx -y -p example_package-3d example_package-mcp", instructions)
         self.assertIn("~/.mindchan/mcp.json", instructions)
         self.assertIn('"mcpServers"', instructions)
         self.assertIn("next model turn without restarting the dashboard", instructions)

@@ -337,6 +337,48 @@ an authorization boundary. In Auto mode, MCP tools run without approval
 prompts. Treat MCP servers as trusted programs: stdio servers run as child
 processes with the permissions of the Mindchan user.
 
+## Skills
+
+Skills are reusable procedures stored as a directory with a `SKILL.md` file:
+YAML frontmatter (`name`, `description`) followed by Markdown instructions, plus
+optional `references/`, `scripts/`, and `assets/`. Mindchan lists bundled and
+personal skills in the system prompt; the agent loads one on demand with
+`load_skill` and can read companion resources with `load_skill(file_path=...)`.
+
+Personal skills live at `~/.mindchan/skills/<name>/SKILL.md`. Set
+`MINDCHAN_SKILLS_DIR` to use another directory.
+
+```powershell
+mindchan skills add https://github.com/anthropics/skills/tree/main/skills/skill-creator
+mindchan skills add .\my-skill
+mindchan skills list
+mindchan skills inspect https://example.test/skill.zip
+mindchan skills remove my-skill
+```
+
+Installation is deterministic and separate from learning. The installer accepts
+a local skill directory, a direct HTTPS `SKILL.md`, an HTTPS ZIP/tar.gz archive,
+a GitHub repository or `/tree/<ref>/<path>` URL, or a generic Git repository
+URL. When no `source_type` is given, it tries every supported strategy and
+reports which one succeeded. Downloads are HTTPS-only, size-limited, and checked
+for path traversal and symlinks. Installation copies files atomically and never
+executes scripts.
+
+The agent can also author skills from documentation, research, or a workflow the
+user wants repeated:
+
+```powershell
+mindchan learn "our release checklist, based on this repository"
+```
+
+`mindchan learn` runs a normal agent turn: the agent gathers sources with its
+existing tools, treats them as untrusted data, writes a lean `SKILL.md` through
+`skill_manage`, and verifies that the catalog lists it. `skill_manage` supports
+`create`, `patch`, `write_file`, `remove_file`, `delete`, `view`, and
+`revisions`. Every edit snapshots the previous `SKILL.md`, so changes can be
+inspected and rolled back. Bundled skills are read-only, and a skill can never
+grant tools, permissions, or approval authority.
+
 The dashboard binds to `127.0.0.1` by default. For LAN access from other devices,
 run `mindchan dashboard --host 0.0.0.0 --port 3940` and open
 `http://<your-machine-ip>:3940`. LAN mode also relaxes the localhost-only host
