@@ -113,7 +113,6 @@ class CliTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:3940", result.output)
         self.assertIn("LAN mode", result.output)
 
-<<<<<<< HEAD
     def test_mcp_add_supports_claude_style_command(self):
         with tempfile.TemporaryDirectory() as directory:
             config_dir = Path(directory) / "installed"
@@ -151,8 +150,6 @@ class CliTests(unittest.TestCase):
             saved = json.loads((config_dir / "mcp.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["mcpServers"]["sculta"]["command"], "node")
 
-=======
->>>>>>> 57197267a76e9e11318623e38f029e40c49f27f4
     def test_mcp_imports_one_config_using_its_filename_as_default_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

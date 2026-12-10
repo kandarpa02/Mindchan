@@ -2,10 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-<<<<<<< HEAD
   const app = $("app");
-=======
->>>>>>> 57197267a76e9e11318623e38f029e40c49f27f4
 
   function createSessionId() {
     if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -1603,91 +1600,6 @@
     clearRetryActions(assistantIndex);
     localStorage.removeItem(key);
   }
-<<<<<<< HEAD
-=======
-  function beginEdit(index, wrapper) {
-    if (state.busy) return;
-    const message = state.messages[index];
-    if (!message || message.role !== "user") return;
-    wrapper.querySelector(".message-actions")?.remove();
-    const content = wrapper.querySelector(".message-content");
-    content.replaceChildren();
-    const textarea = document.createElement("textarea");
-    textarea.className = "edit-area";
-    textarea.value = message.content;
-    const actions = document.createElement("div");
-    actions.className = "message-actions";
-    actions.style.opacity = "1";
-    const cancel = document.createElement("button");
-    cancel.className = "message-action";
-    cancel.textContent = "Cancel";
-    cancel.addEventListener("click", () => renderMessages());
-    const resend = document.createElement("button");
-    resend.className = "message-action";
-    resend.textContent = "Save & resend";
-    resend.addEventListener("click", () => sendMessage(textarea.value, {editIndex: index}));
-    actions.append(cancel, resend);
-    content.append(textarea, actions);
-    textarea.focus();
-    $("messages").scrollTop = $("messages").scrollHeight;
-  }
-  function renderMessages() {
-    $("messages").querySelectorAll(".message").forEach((message) => message.remove());
-    if (!state.messages.length) {
-      $("welcome").classList.remove("hidden");
-      return;
-    }
-    $("welcome").classList.add("hidden");
-    state.messages.forEach((message, index) => {
-      addMessage(message.role, message.content, index, message.attachments, message.html);
-    });
-  }
-  function tokenActionLabel(usage) {
-    if (!usage) return "Tokens used · —";
-    const total = usage.input_tokens + usage.output_tokens;
-    return `Tokens used · ${total.toLocaleString()}`;
-  }
-  async function copyText(text) {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
-    }
-
-    // Clipboard access is unavailable in some plain-HTTP LAN browsers.
-    const field = document.createElement("textarea");
-    field.value = text;
-    field.setAttribute("readonly", "");
-    field.style.position = "fixed";
-    field.style.top = "0";
-    field.style.left = "-9999px";
-    document.body.appendChild(field);
-    try {
-      field.focus();
-      field.select();
-      field.setSelectionRange(0, text.length);
-      const copied = document.execCommand("copy");
-      if (!copied) throw new Error("Clipboard access is unavailable. Select the response text and copy it manually.");
-    } finally {
-      field.remove();
-    }
-  }
-  function renderContext(context) {
-    state.contextData = context;
-    const categories = context?.categories || {};
-    const values = CONTEXT_CATEGORIES.map((category) => ({
-      ...category,
-      tokens: Number.isFinite(categories[category.key]) ? categories[category.key] : 0,
-    }));
-    const total = values.reduce((sum, category) => sum + category.tokens, 0);
-    const limit = Number.isSafeInteger(context?.context_window) && context.context_window > 0
-      ? context.context_window
-      : Number.isSafeInteger(state.contextWindows[state.model]) && state.contextWindows[state.model] > 0
-        ? state.contextWindows[state.model]
-        : null;
-    $("contextUsage").textContent = limit
-      ? `~${total.toLocaleString()} / ${limit.toLocaleString()} tokens`
-      : `~${total.toLocaleString()} tokens · model limit unavailable`;
->>>>>>> 57197267a76e9e11318623e38f029e40c49f27f4
 
   // -----------------------------------------------------------------------
   // Sending and stopping.
