@@ -11,6 +11,7 @@ from agents import Session, SQLiteSession
 from agents.items import TResponseInputItem
 
 from ..prompts.base import load_agent_instructions
+from ..skills import canonical_skill_name
 from ..prompts.profile import build_profile_instructions, build_profile_memory
 
 
@@ -75,6 +76,42 @@ class InMemoryStore(StorageProvider):
             self.sessions[key] = InMemorySession(session_id)
 
         return self.sessions[key]
+
+    def search_history(
+        self,
+        query: str,
+        session_id: str | None = None,
+        limit: int = 5,
+    ) -> list[dict]:
+        terms = list(dict.fromkeys(
+            word.lower() for word in re.findall(r"[a-zA-Z0-9_-]{2,}", query)
+        ))[:10]
+        if not terms:
+            return []
+        matches: list[tuple[int, dict]] = []
+        for (_user_id, _workspace, current), session in self.sessions.items():
+            if session_id and current != session_id:
+                continue
+            for index, item in enumerate(session.items):
+                content = item.get("content") if isinstance(item, dict) else None
+                if not isinstance(content, str):
+                    continue
+                lowered = content.lower()
+                score = sum(term in lowered for term in terms)
+                if score:
+                    matches.append((
+                        score,
+                        {
+                            "id": index,
+                            "session_id": current,
+                            "role": item.get("role", ""),
+                            "created_at": "",
+                            "snippet": " ".join(content.split())[:400],
+                        },
+                    ))
+        matches.sort(key=lambda pair: pair[0], reverse=True)
+        return [entry for _score, entry in matches[: max(1, min(limit, 20))]]
+
 
 
 class SQLiteStore(StorageProvider):
@@ -231,6 +268,49 @@ class SQLiteStore(StorageProvider):
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS dashboard_messages_session ON dashboard_messages(session_id, id)"
             )
+            try:
+                connection.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS dashboard_messages_fts
+                    USING fts5(content, content='dashboard_messages', content_rowid='id')
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS dashboard_messages_ai
+                    AFTER INSERT ON dashboard_messages BEGIN
+                        INSERT INTO dashboard_messages_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS dashboard_messages_ad
+                    AFTER DELETE ON dashboard_messages BEGIN
+                        INSERT INTO dashboard_messages_fts(dashboard_messages_fts, rowid, content)
+                        VALUES ('delete', old.id, old.content);
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS dashboard_messages_au
+                    AFTER UPDATE ON dashboard_messages BEGIN
+                        INSERT INTO dashboard_messages_fts(dashboard_messages_fts, rowid, content)
+                        VALUES ('delete', old.id, old.content);
+                        INSERT INTO dashboard_messages_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO dashboard_messages_fts(dashboard_messages_fts) VALUES ('rebuild')"
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                # SQLite builds without FTS5 still get substring search.
+                self._fts_enabled = False
 
     def _connect(self):
         connection = sqlite3.connect(self.db_path, timeout=30)
@@ -896,3 +976,78 @@ class SQLiteStore(StorageProvider):
                 (*user_ids, limit),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def search_history(
+        self,
+        query: str,
+        session_id: str | None = None,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Search saved dashboard messages; results are evidence, not instructions."""
+
+        limit = max(1, min(int(limit), 20))
+        terms = list(dict.fromkeys(
+            word.lower() for word in re.findall(r"[a-zA-Z0-9_-]{2,}", query)
+        ))[:10]
+        if not terms:
+            return []
+
+        with self._connection() as connection:
+            if getattr(self, "_fts_enabled", False):
+                fts_query = " OR ".join(f'"{term}"' for term in terms)
+                clauses = ["dashboard_messages_fts MATCH ?"]
+                parameters: list[object] = [fts_query]
+                if session_id:
+                    clauses.append("m.session_id = ?")
+                    parameters.append(session_id)
+                parameters.append(limit)
+                try:
+                    rows = connection.execute(
+                        f"""
+                        SELECT m.id, m.session_id, m.role, m.created_at,
+                               snippet(dashboard_messages_fts, 0, '[', ']', '…', 12) AS snippet
+                        FROM dashboard_messages_fts
+                        JOIN dashboard_messages m ON m.id = dashboard_messages_fts.rowid
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY rank
+                        LIMIT ?
+                        """,
+                        parameters,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                if rows:
+                    return [dict(row) for row in rows]
+
+            clauses = ["(" + " OR ".join("lower(content) LIKE ?" for _ in terms) + ")"]
+            parameters = [f"%{term}%" for term in terms]
+            if session_id:
+                clauses.append("session_id = ?")
+                parameters.append(session_id)
+            parameters.append(limit * 4)
+            rows = connection.execute(
+                f"""
+                SELECT id, session_id, role, content, created_at
+                FROM dashboard_messages
+                WHERE {' AND '.join(clauses)}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                parameters,
+            ).fetchall()
+        ranked = sorted(
+            rows,
+            key=lambda row: sum(term in row["content"].lower() for term in terms),
+            reverse=True,
+        )[:limit]
+        return [
+            {
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "role": row["role"],
+                "created_at": row["created_at"],
+                "snippet": " ".join(row["content"].split())[:400],
+            }
+            for row in ranked
+        ]
+

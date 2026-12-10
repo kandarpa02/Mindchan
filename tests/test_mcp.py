@@ -306,7 +306,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
 
         agent = client.create_agent(model)
 
-        self.assertIn(mcp_tool, agent.tools)
+        self.assertIn(mcp_tool.name, {tool.name for tool in agent.tools})
         self.assertIn("manage_mcp", {tool.name for tool in agent.tools})
 
     async def test_install_connects_real_stdio_server_and_exposes_tool_next_turn(self):
@@ -460,7 +460,7 @@ class MCPManagerTests(unittest.IsolatedAsyncioTestCase):
                     base_url="https://example.test/v1", api_key="key", mcp_manager=manager,
                 )
                 agent = client.create_agent(model)
-                self.assertIn(connection.tools[0], agent.tools)
+                self.assertIn(connection.tools[0].name, {tool.name for tool in agent.tools})
 
                 duplicate = json.loads(await tool.on_invoke_tool(None, json.dumps({
                     "action": "install", "config": {"name": "sculta", "command": "npx"},

@@ -2,12 +2,13 @@ import inspect
 import os
 from collections.abc import Sequence
 from contextlib import ExitStack
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from agents import (
     Agent,
     FunctionTool,
     OpenAIChatCompletionsModel,
+    RunConfig,
     Runner,
     Session,
     set_tracing_disabled,
@@ -20,6 +21,7 @@ from openai.types.responses import ResponseTextDeltaEvent
 from .storage import InMemoryStore, StorageProvider
 from ..tools.tools_registry import get_system_tools, get_web_tools
 from ..tools.memory import build_memory_tools
+from ..tools.history import build_search_history_tool
 from ..tools.approval import (
     ApprovalHandler,
     MediumRiskPolicy,
@@ -33,34 +35,17 @@ from ..tools.approval import (
 )
 from ..prompts.base import load_agent_instructions
 from .skill_picker import load_skill_tool
+from ..skills import build_manage_skills_tool, build_skill_manage_tool
 from ..mcp import MCPManager, build_manage_mcp_tool
 
 from ..workspace.service import WorkspaceDatabaseService
 from ..workspace.tools import build_manage_database_tool
 from ..approvals.tools import build_request_approval_tool
 from ..tools.system import WORKSPACE
+from ..tools.resilience import make_tool_resilient, sanitize_call_model_input
+from .delegation import DelegationManager, build_delegate_tool
 
 set_tracing_disabled(True)
-
-
-def _wrap_tool_failure_error(on_invoke: Any) -> Any:
-    """Wrap a FunctionTool's on_invoke_tool so any exception returns an error string.
-
-    The agents SDK may raise UserError or propagate the original exception.
-    This wrapper catches everything and returns a JSON string so the turn continues.
-    """
-
-    async def _safe_invoke(_ctx: Any, raw_arguments: str) -> str:
-        try:
-            return await on_invoke(_ctx, raw_arguments)
-        except Exception as exc:  # noqa: BLE001
-            # Return a string the model can see; never raise.
-            return json.dumps(
-                f"Tool invocation error: {exc}. "
-                "Inspect the output above, fix the request, and retry."
-            )
-
-    return _safe_invoke
 
 
 class _ListedModel(TypedDict):
@@ -153,8 +138,6 @@ class MindchanClient:
     async def get_models(self) -> list[str]:
         return [model["id"] for model in await self.list_models()]
 
-        return _safe
-
     def create_agent(
         self,
         model: OpenAIChatCompletionsModel,
@@ -164,17 +147,25 @@ class MindchanClient:
         workspace_service = self.workspace_service(user_id)
         raw_tools: list[FunctionTool] = [
             load_skill_tool,
+            build_manage_skills_tool(),
+            build_skill_manage_tool(),
             *get_system_tools(),
             *get_web_tools(),
             build_manage_database_tool(workspace_service),
             build_request_approval_tool(workspace_service),
             *build_memory_tools(self.memory, user_id),
         ]
+        history_tool = build_search_history_tool(self.memory, user_id)
+        if history_tool is not None:
+            raw_tools.append(history_tool)
         if self.mcp_manager is not None:
             raw_tools.append(build_manage_mcp_tool(self.mcp_manager))
             raw_tools.extend(self.mcp_manager.get_tools())
 
-        tools = raw_tools
+        tools = [
+            make_tool_resilient(tool) if isinstance(tool, FunctionTool) else tool
+            for tool in raw_tools
+        ]
 
         # Filter tools by enabled_tools
         if self.enabled_tools is not None:
@@ -195,18 +186,35 @@ class MindchanClient:
                 + ", ".join(sorted(duplicate_names))
             )
 
-        tools.extend(self.extra_tools)
+        tools.extend(
+            make_tool_resilient(tool) if isinstance(tool, FunctionTool) else tool
+            for tool in self.extra_tools
+        )
+
+        delegate_enabled = "delegate_task" not in self.disabled_tools and (
+            self.enabled_tools is None or "delegate_task" in self.enabled_tools
+        )
+        if delegate_enabled:
+            delegation = DelegationManager(model, list(tools))
+            tools.append(make_tool_resilient(build_delegate_tool(delegation)))
 
         resolved_instructions = instructions or self.instructions
         if resolved_instructions is None:
-            resolved_instructions = load_agent_instructions(
-                include_memory_instructions=hasattr(self.memory, "add_memory"),
-                profile_instructions=(
-                    self.memory.get_profile_instructions()
-                    if hasattr(self.memory, "get_profile_instructions")
-                    else ""
-                ),
-            )
+            def dynamic_instructions(_context, _agent) -> str:
+                # Rebuild the catalog per model turn so a skill installed or
+                # authored during this run is discoverable immediately. The text
+                # is byte-identical while the catalog is unchanged, so provider
+                # prompt caching still works.
+                return load_agent_instructions(
+                    include_memory_instructions=hasattr(self.memory, "add_memory"),
+                    profile_instructions=(
+                        self.memory.get_profile_instructions()
+                        if hasattr(self.memory, "get_profile_instructions")
+                        else ""
+                    ),
+                )
+
+            resolved_instructions = dynamic_instructions
         return Agent(
             "Mindchan",
             model=model,
@@ -310,6 +318,9 @@ class MindchanClient:
                 input=self._include_memories(message, user_id),
                 session=session,
                 max_turns=max_turns if max_turns is not None else self.max_turns,
+                run_config=RunConfig(
+                    call_model_input_filter=sanitize_call_model_input,
+                ),
             )
         return result
 

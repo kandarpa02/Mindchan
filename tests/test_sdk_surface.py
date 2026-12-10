@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import unittest
@@ -121,7 +122,8 @@ class AgentConfigurationTests(unittest.TestCase):
             return_value="builtin",
         ):
             agent = self.client.create_agent("gpt-4o-mini")
-        self.assertEqual(agent.instructions, "builtin")
+            resolved = asyncio.run(agent.get_system_prompt(None))
+        self.assertEqual(resolved, "builtin")
 
     def test_client_instructions_override_builtin(self):
         self.client.instructions = "client prompt"
