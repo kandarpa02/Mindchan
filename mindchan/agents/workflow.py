@@ -1,4 +1,5 @@
 import inspect
+import logging
 import os
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -9,6 +10,7 @@ from agents import (
     FunctionTool,
     OpenAIChatCompletionsModel,
     RunConfig,
+    RunErrorHandlerResult,
     Runner,
     Session,
     set_tracing_disabled,
@@ -42,15 +44,50 @@ from ..workspace.service import WorkspaceDatabaseService
 from ..workspace.tools import build_manage_database_tool
 from ..approvals.tools import build_request_approval_tool
 from ..tools.system import WORKSPACE
-from ..tools.resilience import make_tool_resilient, sanitize_call_model_input
+from ..tools.compaction import compact_model_input
+from ..tools.resilience import make_tool_resilient
 from .delegation import DelegationManager, build_delegate_tool
 
 set_tracing_disabled(True)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_TURNS = 200
+_UNLIMITED_TURN_VALUES = {"0", "none", "off", "unlimited"}
+
+
+def resolve_max_turns(default: int = DEFAULT_MAX_TURNS) -> int | None:
+    """Read ``MINDCHAN_MAX_TURNS``; ``None`` means run without a turn ceiling."""
+
+    raw = os.environ.get("MINDCHAN_MAX_TURNS", "").strip().lower()
+    if not raw:
+        return default
+    if raw in _UNLIMITED_TURN_VALUES:
+        return None
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid MINDCHAN_MAX_TURNS=%r; using %s", raw, default
+        )
+        return default
 
 
 class _ListedModel(TypedDict):
     id: str
     context_window: int | None
+
+
+def _handle_max_turns(_data) -> RunErrorHandlerResult:
+    """End a run cleanly at its turn ceiling instead of raising mid-stream."""
+
+    return RunErrorHandlerResult(
+        final_output=(
+            "I stopped because this run reached its configured turn limit. "
+            "Reply 'continue' to resume from the same session."
+        ),
+        include_in_history=False,
+    )
 
 
 class MindchanClient:
@@ -68,7 +105,7 @@ class MindchanClient:
         approval_handler: ApprovalHandler | None = None,
         permission_mode: PermissionMode = "auto",
         medium_risk: MediumRiskPolicy = "auto",
-        max_turns: int | None = 20,
+        max_turns: int | None = DEFAULT_MAX_TURNS,
         verbose: bool = False,
     ) -> None:
 
@@ -318,8 +355,9 @@ class MindchanClient:
                 input=self._include_memories(message, user_id),
                 session=session,
                 max_turns=max_turns if max_turns is not None else self.max_turns,
+                error_handlers={"max_turns": _handle_max_turns},
                 run_config=RunConfig(
-                    call_model_input_filter=sanitize_call_model_input,
+                    call_model_input_filter=compact_model_input,
                 ),
             )
         return result

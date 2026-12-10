@@ -119,6 +119,16 @@ client. Using `async with MindchanClient(...)` does this automatically.
 you want to consume events yourself. Both accept per-call `instructions=` and
 `max_turns=`. Set `verbose=True` to print streamed deltas and tool activity.
 
+Each user message runs up to 200 model turns by default. Set
+`MINDCHAN_MAX_TURNS` to change the ceiling; `none`, `0`, `off`, or `unlimited`
+removes it. A run that reaches the ceiling stops cleanly with a short notice
+instead of raising, and replying `continue` resumes the same session. Long
+sessions stay inside the context window because old tool outputs and old
+message text are compacted before each model call
+(`MINDCHAN_COMPACT_KEEP_RECENT` default 16, `MINDCHAN_MAX_TOOL_OUTPUT_CHARS`
+default 2000, `MINDCHAN_MAX_TEXT_CHARS` default 12000). Compaction trims only
+the prompt copy sent to the model; stored conversations are unchanged.
+
 ## Python tasks
 
 Mindchan can run focused Python scripts for tasks not covered by dedicated tools.

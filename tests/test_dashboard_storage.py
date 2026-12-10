@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from agents.exceptions import MaxTurnsExceeded
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseReasoningSummaryTextDeltaEvent,
@@ -1121,6 +1122,109 @@ class SQLiteStoreTests(unittest.IsolatedAsyncioTestCase):
             )
             async for _ in body:
                 pass
+            app.state.store.close()
+
+    async def test_stream_failure_saves_partial_answer_and_reports_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+
+            class FailingRun:
+                final_output = ""
+
+                async def stream_events(self):
+                    yield SimpleNamespace(
+                        type="raw_response_event",
+                        data=ResponseTextDeltaEvent.model_construct(
+                            delta="Partial answer",
+                            sequence_number=1,
+                            type="response.output_text.delta",
+                            item_id="item-1",
+                            output_index=0,
+                            content_index=0,
+                        ),
+                    )
+                    raise RuntimeError("provider dropped the stream")
+
+            class FailingClient:
+                async def chat_box(self, *args, **kwargs):
+                    return FailingRun()
+
+            app.state.client = FailingClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="failing-chat",
+                    message="fail mid-stream",
+                    model="test-model",
+                )
+            )
+            payloads = [payload async for payload in response.body_iterator]
+            self.assertTrue(
+                any('"type": "error"' in payload for payload in payloads)
+            )
+            self.assertEqual(
+                [
+                    (message["role"], message["content"])
+                    for message in app.state.store.list_messages("failing-chat")
+                ],
+                [
+                    ("user", "fail mid-stream"),
+                    ("assistant", "Partial answer"),
+                ],
+            )
+            app.state.store.close()
+
+    async def test_turn_limit_saves_partial_answer_and_explains_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "dashboard.sqlite3")
+
+            class ExhaustedRun:
+                final_output = ""
+
+                async def stream_events(self):
+                    yield SimpleNamespace(
+                        type="raw_response_event",
+                        data=ResponseTextDeltaEvent.model_construct(
+                            delta="Half an answer",
+                            sequence_number=1,
+                            type="response.output_text.delta",
+                            item_id="item-1",
+                            output_index=0,
+                            content_index=0,
+                        ),
+                    )
+                    raise MaxTurnsExceeded("Max turns (2) exceeded")
+
+            class ExhaustedClient:
+                async def chat_box(self, *args, **kwargs):
+                    return ExhaustedRun()
+
+            app.state.client = ExhaustedClient()
+            chat_route = next(
+                route for route in app.routes
+                if getattr(route, "path", None) == "/api/chat"
+            )
+            response = await chat_route.endpoint(
+                ChatRequest(
+                    session_id="turn-limit-chat",
+                    message="keep going",
+                    model="test-model",
+                )
+            )
+            payloads = [payload async for payload in response.body_iterator]
+            self.assertTrue(
+                any("Reply 'continue'" in payload for payload in payloads)
+            )
+            self.assertEqual(
+                [
+                    (message["role"], message["content"])
+                    for message in app.state.store.list_messages("turn-limit-chat")
+                ],
+                [("user", "keep going"), ("assistant", "Half an answer")],
+            )
             app.state.store.close()
 
     async def test_editing_chat_turn_resends_and_drops_later_turns(self):

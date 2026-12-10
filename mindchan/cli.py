@@ -30,17 +30,20 @@ app.add_typer(skills_app, name="skills")
 
 
 def _handle_expected_windows_disconnect(loop, context: dict) -> None:
-    """Ignore the Proactor shutdown race after a peer forcibly closes a socket."""
+    """Ignore Proactor races after a peer forcibly closes a socket.
+
+    Windows reports these as WinError 10054 from several callback shapes, not
+    only the transport shutdown path: browser reloads close SSE streams, and
+    the transport later runs ``_call_connection_lost`` on a dead socket. They
+    are transport noise, not application failures.
+    """
+
     exception = context.get("exception")
-    message = context.get("message", "")
     is_windows = getattr(loop, "_proactor", None) is not None
     if (
         is_windows
-        and isinstance(exception, ConnectionResetError)
-        and getattr(exception, "winerror", None) == 10054
-        and "Fatal error on transport" in message
-        and context.get("protocol") is not None
-        and context.get("transport") is not None
+        and isinstance(exception, (ConnectionResetError, ConnectionAbortedError))
+        and getattr(exception, "winerror", None) in {10053, 10054}
     ):
         return
 
@@ -186,7 +189,7 @@ def learn(
     session_id: str = typer.Option("learn", "--session", help="Session id for the learning turn."),
 ) -> None:
     """Run the learning workflow as a normal agent turn."""
-    from .agents.workflow import MindchanClient
+    from .agents.workflow import MindchanClient, resolve_max_turns
     from .config.settings import load_settings
 
     settings = load_settings()
@@ -196,6 +199,7 @@ def learn(
         async with MindchanClient(
             base_url=settings.base_url,
             api_key=settings.api_key,
+            max_turns=resolve_max_turns(),
         ) as client:
             return await client.chat(
                 model or settings.model,

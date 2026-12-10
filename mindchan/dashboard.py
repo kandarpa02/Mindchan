@@ -24,6 +24,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote, urlparse
 
 import keyring
+from agents.exceptions import MaxTurnsExceeded
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -40,7 +41,11 @@ from openai.types.responses import (
 )
 
 from .agents.storage import SQLiteStore
-from .agents.workflow import MindchanClient
+from .agents.workflow import (
+    DEFAULT_MAX_TURNS,
+    MindchanClient,
+    resolve_max_turns,
+)
 from .mcp import MCPManager
 from .tools.approval import use_medium_risk_policy, use_tool_approval_handler, use_tool_permission_mode
 from .tools.system import resolve_path
@@ -49,9 +54,17 @@ from .skills import canonical_skill_name, list_skills, load_skill
 logger = logging.getLogger(__name__)
 KEYRING_SERVICE = "mindchan-dashboard"
 KEYRING_USERNAME = "default"
+DEFAULT_DASHBOARD_MAX_TURNS = DEFAULT_MAX_TURNS
 DATABASE_PATH = Path(
     os.environ.get("MINDCHAN_DASHBOARD_DB", Path.home() / ".mindchan" / "dashboard.sqlite3")
 )
+
+
+def _configured_max_turns() -> int | None:
+    """Read the per-message turn ceiling, allowing an explicit unlimited mode."""
+
+    return resolve_max_turns(DEFAULT_DASHBOARD_MAX_TURNS)
+
 TEXT_ATTACHMENT_TYPES = {
     "text/plain",
     "text/markdown",
@@ -664,6 +677,7 @@ def create_app(
             api_key=saved_api_key,
             memory=store,
             mcp_manager=mcp_manager,
+            max_turns=_configured_max_turns(),
         )
 
     @app.middleware("http")
@@ -871,6 +885,7 @@ def create_app(
             api_key=api_key,
             memory=store,
             mcp_manager=mcp_manager,
+            max_turns=_configured_max_turns(),
         )
         app.state.model_context_windows = {}
         app.state.default_model = request.model
@@ -1153,6 +1168,24 @@ def create_app(
             usage = {"input_tokens": 0, "output_tokens": 0}
             usage_available = False
 
+            def save_partial_answer() -> None:
+                """Keep whatever streamed before a failure instead of losing it."""
+
+                nonlocal assistant_saved
+                if assistant_saved or not answer_parts:
+                    return
+                partial = "".join(answer_parts)
+                if not partial.strip():
+                    return
+                store.save_message(
+                    request.session_id,
+                    "assistant",
+                    partial,
+                    attachments=_workspace_references(partial),
+                    usage=usage if usage_available else None,
+                )
+                assistant_saved = True
+
             async def request_approval(approval_request) -> bool:
                 approval_id = approval_request.id
                 approval = _PendingToolApproval(
@@ -1414,18 +1447,25 @@ def create_app(
                     if events is not None:
                         async for _ in events:
                             pass
-                if answer_parts and not assistant_saved:
-                    answer_text = "".join(answer_parts)
-                    store.save_message(
-                        request.session_id,
-                        "assistant",
-                        answer_text,
-                        attachments=_workspace_references(answer_text),
-                        usage=usage if usage_available else None,
-                    )
+                save_partial_answer()
                 raise
+            except MaxTurnsExceeded as exc:
+                # Safety net: the SDK error handler normally ends the run
+                # cleanly, but keep a readable stop if the exception escapes.
+                logger.warning("Chat run reached its turn limit: %s", exc)
+                save_partial_answer()
+                yield _event(
+                    {
+                        "type": "error",
+                        "message": (
+                            "This run reached its turn limit. "
+                            "Reply 'continue' to resume from the same session."
+                        ),
+                    }
+                )
             except Exception as exc:
                 logger.exception("Dashboard chat stream failed")
+                save_partial_answer()
                 yield _event({"type": "error", "message": str(exc)})
 
         subscriber = asyncio.Queue()

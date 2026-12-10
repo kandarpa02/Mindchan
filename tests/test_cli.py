@@ -36,6 +36,45 @@ class CliTests(unittest.TestCase):
 
         loop.default_exception_handler.assert_not_called()
 
+    def test_proactor_connection_lost_callback_is_ignored(self):
+        loop = unittest.mock.Mock()
+        loop._proactor = object()
+        error = ConnectionResetError(10054, "connection reset")
+        error.winerror = 10054
+        context = {
+            "message": (
+                "Exception in callback "
+                "_ProactorBasePipeTransport._call_connection_lost(None)"
+            ),
+            "exception": error,
+        }
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_not_called()
+
+    def test_windows_abort_disconnect_is_ignored(self):
+        loop = unittest.mock.Mock()
+        loop._proactor = object()
+        error = ConnectionAbortedError(10053, "connection aborted")
+        error.winerror = 10053
+        context = {"message": "Fatal error on transport", "exception": error}
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_not_called()
+
+    def test_unrelated_windows_connection_errors_are_reported(self):
+        loop = unittest.mock.Mock()
+        loop._proactor = object()
+        error = ConnectionResetError(10054, "connection reset")
+        error.winerror = 10054
+        context = {"message": "Unrelated failure", "exception": ValueError("boom")}
+
+        _handle_expected_windows_disconnect(loop, context)
+
+        loop.default_exception_handler.assert_called_once_with(context)
+
     def test_expected_windows_disconnect_is_not_ignored_on_other_loops(self):
         loop = unittest.mock.Mock()
         loop._proactor = None
