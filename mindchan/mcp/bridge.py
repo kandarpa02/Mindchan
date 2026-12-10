@@ -14,6 +14,7 @@ from mcp.client.stdio import stdio_client
 from mcp.types import Tool as MCPTool
 
 from ..tools.approval import request_tool_approval
+from ..tools.resilience import malformed_arguments_message, repair_tool_arguments
 from .schemas import MCPServerConfig
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,12 @@ class MCPServerConnection:
         description = f"[{self.config.name}] {mcp_tool.description or mcp_tool.name}"
 
         async def invoke(_context: Any, raw_arguments: str) -> str:
+            repaired_arguments = repair_tool_arguments(
+                raw_arguments,
+                mcp_tool.input_schema or {"type": "object", "properties": {}},
+            )
+            if repaired_arguments is None:
+                return malformed_arguments_message(tool_name)
             if self.session is None:
                 return json.dumps(
                     f"MCP server {self.config.name!r} is not connected. "
@@ -121,7 +128,7 @@ class MCPServerConnection:
 
             # Parse arguments — be tolerant so one bad JSON payload never raises.
             try:
-                arguments = json.loads(raw_arguments)
+                arguments = json.loads(repaired_arguments)
             except json.JSONDecodeError as exc:
                 return json.dumps(
                     f"MCP tool {tool_name!r} failed to parse arguments: {exc}. "

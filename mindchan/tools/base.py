@@ -9,6 +9,7 @@ from agents import FunctionTool
 from pydantic import BaseModel
 
 from .approval import request_tool_approval
+from .resilience import repair_tool_arguments
 
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
 RiskLevel = Literal["low", "medium", "high", "critical"]
@@ -35,7 +36,17 @@ def create_tool(
 
     async def invoke(_ctx: Any, raw_arguments: str) -> str:
         try:
-            args = schema.model_validate_json(raw_arguments)
+            repaired_arguments = repair_tool_arguments(
+                raw_arguments,
+                schema.model_json_schema(),
+            )
+            if repaired_arguments is None:
+                return json.dumps(
+                    f"Tool '{name}' was not executed: invalid JSON arguments. "
+                    "Inspect the parameter schema, correct the syntax, and issue "
+                    "a new call. Do not repeat the identical malformed input."
+                )
+            args = schema.model_validate_json(repaired_arguments)
             should_request_approval = (
                 requires_approval(args)
                 if callable(requires_approval)
